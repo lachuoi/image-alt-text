@@ -2,5 +2,5 @@ package caller:app@0.1.0;
 
 world caller {
   import lachuoi:alt-text/alt@0.1.0;
-  export wasi:cli/run@0.2.2;
+  export wasi:cli/run@0.3.0;
 }

@@ -1,23 +1,25 @@
-#[allow(warnings)]
-mod bindings;
+wit_bindgen::generate!({ world: "caller", path: "wit", generate_all });
 
 struct Component;
 
-impl bindings::exports::wasi::cli::run::Guest for Component {
-    fn run() -> Result<(), ()> {
-        // Call the imported image-alt-text library component!
-        let url = std::env::args().nth(1).unwrap_or_default();
-        match bindings::lachuoi::alt_text::alt::generate_from_url(&url, "en", "concise") {
-            Ok(text) => {
-                println!("CALLER: alt = {text}");
-                Ok(())
-            }
-            Err(e) => {
-                println!("CALLER: error = {e:?}");
-                Err(())
-            }
+async fn out(s: &str) {
+    use wasip3::wit_stream;
+    let (mut w, r) = wit_stream::new::<u8>();
+    let fut = wasip3::cli::stdout::write_via_stream(r);
+    let _ = w.write_all(s.as_bytes().to_vec()).await;
+    drop(w);
+    let _ = fut.await;
+}
+
+impl exports::wasi::cli0_3_0::run::Guest for Component {
+    async fn run() -> Result<(), ()> {
+        let args = wasip3::cli::environment::get_arguments();
+        let url = args.get(1).cloned().unwrap_or_default();
+        match lachuoi::alt_text::alt::generate_from_url(url.clone(), "en".to_string(), "concise".to_string()).await {
+            Ok(text) => { out(&format!("CALLER: alt = {text}\n")).await; Ok(()) }
+            Err(e) => { out(&format!("CALLER: error = {e:?}\n")).await; Err(()) }
         }
     }
 }
 
-bindings::export!(Component with_types_in bindings);
+export!(Component);

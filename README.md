@@ -4,17 +4,17 @@ Generate **alt text** for an image — the kind you paste into an SNS or
 micro-blog post (Mastodon, Bluesky, X, Instagram, blog captions) — using
 the [Synthetic.new](https://dev.synthetic.new/docs/api/overview) vision API.
 
-It compiles to a **WASI Preview 2 component** (`wasm32-wasip2`) with
-[`cargo-component`] and talks HTTPS through `wasi:http/outgoing-handler`,
-so it runs anywhere with a WASI p2 runtime (verified with
-[`wasmtime`]).
+It compiles to a **WASI Preview 3 component** (`wasm32-wasip3`) with
+[`wit-bindgen`] on the [`wasip3`] bindings crate, and talks HTTPS through
+`wasi:http/client@0.3.0` (async). Verified with [`wasmtime`] 48
+(`-S p3 -S http`).
 
 That single component exports **two things**:
 
 - **`wasi:cli/run`** — a normal CLI (`wasmtime run image_alt_text.wasm pic.jpg`).
 - **`lachuoi:alt-text/alt`** — a reusable interface other components can
-  `import` and call directly (`generate`, `generate-from-url`), no
-  subprocess, no stdin/stdout.
+  `import` and call directly (`generate`, `generate-from-url`, both `async`),
+  no subprocess, no stdin/stdout.
 
 So it's both a command you run *and* a library your other wasm components
 compose with (see [Use from another component](#use-from-another-component)).
@@ -22,7 +22,8 @@ compose with (see [Use from another component](#use-from-another-component)).
 The model is pinned to **`syn:small:vision`** — fast and cheap, ideal for
 short, frequent alt text.
 
-[`cargo-component`]: https://github.com/bytecodealliance/cargo-component
+[`wit-bindgen`]: https://github.com/bytecodealliance/wit-bindgen
+[`wasip3`]: https://crates.io/crates/wasip3
 [`wasmtime`]: https://wasmtime.dev
 
 ---
@@ -31,17 +32,17 @@ short, frequent alt text.
 
 ```sh
 # 1. build the component (release)
-cargo component build --release --target wasm32-wasip2
-#    → target/wasm32-wasip2/release/image_alt_text.wasm
+cargo build --lib --release --target wasm32-wasip3
+#    → target/wasm32-wasip3/release/image_alt_text.wasm
 
 # 2. set your key (never passed on the command line)
 export SYNTHETIC_API_KEY=syn_...
 
 # 3. run
 wasmtime run \
-  -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y \
+  -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y \
   --dir . \
-  target/wasm32-wasip2/release/image_alt_text.wasm sunset.jpg
+  target/wasm32-wasip3/release/image_alt_text.wasm sunset.jpg
 ```
 
 Or, using the bundled helpers:
@@ -57,9 +58,9 @@ SYNTHETIC_API_KEY=syn_... cat meme.webp | just pipe --lang ko
 
 | Tool | Why | Install |
 |------|-----|---------|
-| Rust + `wasm32-wasip2` target | compile the component | `rustup target add wasm32-wasip2` |
-| [`cargo-component`] | build WASI p2 components | `cargo install cargo-component --locked` |
-| [`wasmtime`] | run the component | https://wasmtime.dev |
+| Rust + `wasm32-wasip3` target | compile the component | `rustup target add wasm32-wasip3` |
+| [`wasmtime`] 48+ | run the component (`-S p3`) | https://wasmtime.dev |
+| `wac` (optional) | compose with other components | `cargo install wac-cli` |
 | `just` (optional) | task runner | `cargo install just` |
 
 ---
@@ -67,29 +68,24 @@ SYNTHETIC_API_KEY=syn_... cat meme.webp | just pipe --lang ko
 ## Build
 
 ```sh
-cargo component build --target wasm32-wasip2           # debug
-cargo component build --release --target wasm32-wasip2 # release (lto, opt-level=z)
+cargo build --lib --target wasm32-wasip3           # debug
+cargo build --lib --release --target wasm32-wasip3 # release (lto, opt-level=z)
 ```
 
 The artifact is a **component** (not a core module):
 
 ```
-target/wasm32-wasip2/release/image_alt_text.wasm   ~400 KB
+target/wasm32-wasip3/release/image_alt_text.wasm   ~400 KB
 ```
-
-> Note: some `cargo-component` versions print `Creating … target/wasm32-wasip1/…`
-> in the log even though they write the real file under `target/wasm32-wasip2/`.
-> Trust the `wasm32-wasip2/` path and `file …` reporting
-> `WebAssembly … (component)`.
 
 Verify it's a component:
 
 ```sh
-file target/wasm32-wasip2/release/image_alt_text.wasm
+file target/wasm32-wasip3/release/image_alt_text.wasm
 # → WebAssembly (wasm) binary version 0x1000d (component)
 
-# Shows both exports: wasi:cli/run@0.2.2 + lachuoi:alt-text/alt@0.1.0
-wasm-tools component wit target/wasm32-wasip2/release/image_alt_text.wasm | grep export
+# Shows both exports: wasi:cli/run@0.3.0 + lachuoi:alt-text/alt@0.1.0
+wasm-tools component wit target/wasm32-wasip3/release/image_alt_text.wasm | grep export
 ```
 
 ---
@@ -113,9 +109,9 @@ interface alt {
         request-failed(string),
         no-content(string),
     }
-    generate: func(image: list<u8>, mime: string, lang: string, tone: string)
+    generate: async func(image: list<u8>, mime: string, lang: string, tone: string)
         -> result<string, error>;
-    generate-from-url: func(url: string, lang: string, tone: string)
+    generate-from-url: async func(url: string, lang: string, tone: string)
         -> result<string, error>;
 }
 ```
@@ -125,7 +121,7 @@ interface alt {
 ```wit
 world caller {
     import lachuoi:alt-text/alt@0.1.0;   // ← provided by this component
-    export wasi:cli/run@0.2.2;
+    export wasi:cli/run@0.3.0;
 }
 ```
 
@@ -139,7 +135,7 @@ let alt = bindings::lachuoi::alt_text::alt::generate_from_url(
 
 ```sh
 wac plug caller.wasm --plug image_alt_text.wasm -o composed.wasm
-wasmtime run -S http -S inherit-network=y -S allow-ip-name-lookup=y \
+wasmtime run -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y \
   --env SYNTHETIC_API_KEY=$SYNTHETIC_API_KEY composed.wasm https://example.com/photo.jpg
 ```
 
@@ -157,21 +153,22 @@ just demo-compose
 
 ## Run
 
-The runner needs four wasmtime flags:
+The runner needs these wasmtime flags:
 
 ```sh
 wasmtime run \
+  -S p3 \                      # enable WASI preview 3 (wasi:http@0.3.0)
   -S http \                    # enable outbound HTTPS (wasi:http)
   -S inherit-network=y \       # let the guest dial the network
   -S allow-ip-name-lookup=y \  # DNS resolution
   -S inherit-env=y \           # pass SYNTHETIC_API_KEY to the guest
   --dir . \                    # preopen the cwd so files can be read
-  target/wasm32-wasip2/release/image_alt_text.wasm <image> [options]
+  target/wasm32-wasip3/release/image_alt_text.wasm <image> [options]
 ```
 
-- **`-S http`** is mandatory — without it every request fails (`Cannot
-  enable wasi-http for core wasm modules` happens only for *core* modules;
-  this tool is a *component*, so `-S http` is accepted).
+- **`-S p3`** enables WASI preview 3; **`-S http`** provides the
+  `wasi:http@0.3.0` host implementation. Without **both**, linking fails
+  (`wasi:http/types@0.3.0 … resource implementation is missing`).
 - **`--dir .`** is needed for a file-path argument. WASI has no ambient
   filesystem access. Use `--dir /path/to/images` and a path relative to it,
   or feed bytes on **stdin** (`-`), which needs no `--dir`.
@@ -189,11 +186,8 @@ cat pic.jpg | just pipe --lang en
 
 ### Via `cargo run`
 
-`.cargo/config.toml` sets a wasmtime runner, so:
-
-```sh
-cargo run -- pic.jpg --lang ko
-```
+`cargo run` builds the host binary; use `just run` (or the explicit
+`wasmtime run -S p3 …` command) to run the wasm component.
 
 ---
 
@@ -269,12 +263,12 @@ Qualities:
 
 | File | Role |
 |------|------|
-| `src/lib.rs` | Core (MIME sniffing, `data:`/URL building, prompt, parsing, retry) **plus** the wasm guest that exports `wasi:cli/run` + `lachuoi:alt-text/alt`. **18 unit tests.** |
-| `src/wasi_http.rs` | One request via `wasi:http/outgoing-handler` (redirect-aware; keeps non-default ports in the authority). |
+| `src/lib.rs` | Core (MIME sniffing, `data:`/URL building, prompt, parsing, retry) **plus** the wasm guest (`wit_bindgen::generate!`) exporting `wasi:cli/run` + `lachuoi:alt-text/alt`. **18 unit tests.** |
+| `src/wasi_http.rs` | One request via `wasi:http/client@0.3.0` (async; body written by a spawned task). |
 | `src/bin/cli.rs` | Native CLI for the host (`--features native`): uses `ureq`. Same core. |
-| `wit/alt-text.wit` | The `lachuoi:alt-text/alt` interface + world (exports `alt` and `wasi:cli/run`). |
+| `wit/alt-text.wit` | The `lachuoi:alt-text/alt` interface + world (`include wasi:cli/command@0.3.0; export alt;`). |
+| `wit/deps/` | Vendored WASI p3 WIT (`wasi:http@0.3.0`, `wasi:cli@0.3.0`, …) from the `wasip3` crate. |
 | `examples/caller/` | A component that imports `alt` and calls it; composed via `wac`. |
-| `src/bindings.rs` | Generated by `cargo component` at build time (git-ignored). |
 
 Request shape (OpenAI-compatible):
 
@@ -331,9 +325,10 @@ request-body construction.
 
 | Symptom | Fix |
 |---------|-----|
-| `Cannot enable wasi-http for core wasm modules` | You're running a **core** `.wasm`. Build a **component** (`cargo component build`, not plain `cargo build`) and run the `target/wasm32-wasip2/…` file. |
+| `wasi:http/types@0.3.0 … resource implementation is missing` | You forgot `-S p3` ([`-S http`] alone isn't enough for p3), or the `wasip3` crate version doesn't match wasmtime. Use `wasip3 = "0.9"` (→ `wasi:http@0.3.0`) with wasmtime 48. |
+| `request hangs` (POST) | The p3 request body backpressures until `client.send` drains it — write the body in a **spawned task** (already done in `src/wasi_http.rs`; needs the `async-spawn` feature). |
 | `opening …: No such file or directory` | Add `--dir .` (or `--dir <image dir>`), or pipe the bytes on stdin. |
-| request hangs / `connection refused` | Add `-S http -S inherit-network=y -S allow-ip-name-lookup=y`. |
+| `connection refused` / DNS | Add `-S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y`. |
 | `SYNTHETIC_API_KEY is not set` | `export SYNTHETIC_API_KEY=…` **and** `-S inherit-env=y` (or `--env SYNTHETIC_API_KEY=…`). |
 | `HTTP … failed with status 401` | Bad/missing key. |
 | `HTTP … failed with status 400: Failed to download file: 404/400 …` | The API couldn't fetch your **URL** (wrong link, or a host that blocks bots like some Wikimedia thumb sizes). Use a direct image URL or download it locally. |
@@ -343,6 +338,9 @@ request-body construction.
 | `could not find assistant content` (old builds) | Was the truncated-reasoning bug; current versions raise `--max-tokens` and report truncation clearly. Set `ALT_DEBUG=1` to see the raw response. |
 | `unsupported image format` | Only JPEG, PNG, GIF, WebP, TIFF are supported. |
 | Retrying a URL: `4xx` is **not** retried | Only `5xx`/`429`/`408` and network errors retry. A `400` means the request/URL is bad. |
+| Composed caller: `cannot block a synchronous task before returning` | A sync `alt` export can't `block_on` inside another component's async call. The `alt` functions are `async func` — call them with `.await`. |
+
+[`-S http`]: https://docs.wasmtime.dev
 
 ---
 

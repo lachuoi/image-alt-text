@@ -1,41 +1,40 @@
-# image-alt-text — SNS/micro-blog alt text (WASI component: CLI + library export)
+# image-alt-text — SNS/micro-blog alt text (WASI p3 component: CLI + library export)
 #
 # Run `just` (or `just help`) to list tasks.
 
 default: help
-
 help:
     @just --list
+
+# wasmtime flags for WASI preview 3 + outbound HTTPS + cwd preopened.
+wt := "-S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y --dir ."
+wasm := "./target/wasm32-wasip3/debug/image_alt_text.wasm"
 
 # Host-side unit tests (no wasm runtime needed)
 test:
     cargo test --lib --target x86_64-unknown-linux-gnu
 
-# Build the WASI component (debug) → target/wasm32-wasip2/debug/image_alt_text.wasm
+# Build the WASI p3 component (debug)
 build:
-    cargo component build --target wasm32-wasip2
+    cargo build --lib --target wasm32-wasip3
 
-# Build the WASI component (release)
+# Build the WASI p3 component (release)
 build-release:
-    cargo component build --release --target wasm32-wasip2
+    cargo build --lib --release --target wasm32-wasip3
 
 # Build the native CLI (host)
 build-native:
     cargo build --bin image-alt-text --features native --target x86_64-unknown-linux-gnu
 
-# wasmtime flags: outbound HTTPS + DNS + the cwd preopened.
-wasmtime_flags := "-S http -S inherit-network=y -S allow-ip-name-lookup=y --dir ."
-wasm := "./target/wasm32-wasip2/debug/image_alt_text.wasm"
-
 # Run the CLI component:  just run <image-or-url> [--lang ko]
 run image *flags: build
-    @wasmtime run {{wasmtime_flags}} \
+    @wasmtime run {{wt}} \
       --env "SYNTHETIC_API_KEY=${SYNTHETIC_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^SYNTHETIC_API_KEY=//p')}" \
       {{wasm}} {{image}} {{flags}}
 
 # Alt text from stdin:  cat pic.jpg | just pipe --lang ko
 pipe *flags: build
-    @wasmtime run -S http -S inherit-network=y -S allow-ip-name-lookup=y \
+    @wasmtime run -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y \
       --env "SYNTHETIC_API_KEY=${SYNTHETIC_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^SYNTHETIC_API_KEY=//p')}" \
       {{wasm}} - {{flags}}
 
@@ -45,10 +44,10 @@ inspect: build
 
 # Prove component-to-component: compose examples/caller with this lib and run it.
 demo-compose: build
-    cd examples/caller && cargo component build --target wasm32-wasip2
-    wac plug examples/caller/target/wasm32-wasip2/debug/caller.wasm \
+    cd examples/caller && cargo build --lib --target wasm32-wasip3
+    wac plug examples/caller/target/wasm32-wasip3/debug/caller.wasm \
       --plug {{wasm}} -o examples/caller/composed.wasm
-    @wasmtime run -S http -S inherit-network=y -S allow-ip-name-lookup=y \
+    @wasmtime run {{wt}} \
       --env "SYNTHETIC_API_KEY=${SYNTHETIC_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^SYNTHETIC_API_KEY=//p')}" \
       examples/caller/composed.wasm "https://www.rust-lang.org/logos/rust-logo-512x512.png"
 

@@ -214,7 +214,7 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn detect_mime(b: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_mime(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
     } else if b.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -234,7 +234,7 @@ fn detect_mime(b: &[u8]) -> Option<&'static str> {
 // Prompt
 // ---------------------------------------------------------------------------
 
-fn build_prompt(lang: &str, tone: &str) -> String {
+pub(crate) fn build_prompt(lang: &str, tone: &str) -> String {
     let language = match lang {
         "auto" => "the same language as any visible text, otherwise English".to_string(),
         code => language_name(code).to_string(),
@@ -278,7 +278,7 @@ fn language_name(code: &str) -> &str {
 // JSON request
 // ---------------------------------------------------------------------------
 
-fn build_request_body(model: &str, image_url: &str, prompt: &str, max_tokens: u32) -> String {
+pub(crate) fn build_request_body(model: &str, image_url: &str, prompt: &str, max_tokens: u32) -> String {
     format!(
         "{{\"model\":{model},\"max_tokens\":{max_tokens},\"temperature\":0.4,\
 \"messages\":[\
@@ -296,7 +296,7 @@ fn build_request_body(model: &str, image_url: &str, prompt: &str, max_tokens: u3
     )
 }
 
-fn base64_data_url(mime: &str, bytes: &[u8]) -> String {
+pub(crate) fn base64_data_url(mime: &str, bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() / 3 * 4 + 32);
     s.push_str("data:");
     s.push_str(mime);
@@ -366,7 +366,7 @@ pub fn json_string(s: &str) -> String {
 /// targets (host tests, native builds) we use the blocking `ureq` client so
 /// the same code path can be exercised without a wasm runtime.
 
-fn extract_alt_text(json: &str) -> Result<String, String> {
+pub(crate) fn extract_alt_text(json: &str) -> Result<String, String> {
     if std::env::var_os("ALT_DEBUG").is_some() {
         eprintln!("[alt-debug] raw response:\n{json}");
     }
@@ -692,78 +692,160 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// WASM component guest: exports BOTH `wasi:cli/run` (CLI) and
-// `lachuoi:alt-text/alt` (reusable library interface). Generated bindings live
-// in `src/bindings.rs`, produced by `cargo component`.
+// WASM component guest (WASI preview 3). Exports BOTH `wasi:cli/run` (CLI)
+// and `lachuoi:alt-text/alt` (reusable interface). Bindings are generated here
+// with wit-bindgen from `wit/`.
 // ---------------------------------------------------------------------------
 #[cfg(target_arch = "wasm32")]
 #[allow(warnings)]
-mod bindings;
-#[cfg(target_arch = "wasm32")]
 mod wasi_http;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_guest {
-    use std::io::Read;
+    use std::collections::HashMap;
 
-    use crate::{ensure_success, generate, generate_url, json_string, Options, API_URL, DEFAULT_MODEL};
+    use wasip3::wit_bindgen::rt::async_support::{StreamReader, StreamWriter};
+    use wasip3::cli;
 
-    use crate::bindings;
-    use crate::wasi_http;
-    use wasi as wasi_http_types;
+    use crate::{ensure_success, json_string, Options, API_URL, DEFAULT_MODEL};
+
+    wit_bindgen::generate!({ world: "alt-text", path: "wit", generate_all });
 
     struct Component;
 
-    impl bindings::exports::wasi::cli::run::Guest for Component {
-        fn run() -> Result<(), ()> {
-            match cli() {
+    // ---- reusable library exports (synchronous) -----------------------------
+
+    impl exports::lachuoi::alt_text::alt::Guest for Component {
+        async fn generate(
+            image: Vec<u8>,
+            _mime: String,
+            lang: String,
+            tone: String,
+        ) -> Result<String, exports::lachuoi::alt_text::alt::Error> {
+            let opts = Options { lang, tone, ..Options::default() };
+            generate_async(Source::Bytes(image), &opts).await.map_err(classify)
+        }
+
+        async fn generate_from_url(
+            url: String,
+            lang: String,
+            tone: String,
+        ) -> Result<String, exports::lachuoi::alt_text::alt::Error> {
+            let opts = Options { lang, tone, ..Options::default() };
+            generate_async(Source::Url(url), &opts).await.map_err(classify)
+        }
+    }
+
+    // ---- CLI export (`wasi:cli/run`, async) ---------------------------------
+
+    impl exports::wasi::cli::run::Guest for Component {
+        async fn run() -> Result<(), ()> {
+            match run_cli().await {
                 Ok(()) => Ok(()),
                 Err(e) => {
-                    eprintln!("image-alt-text: {e}");
+                    stderr(&format!("image-alt-text: {e}\n")).await;
                     Err(())
                 }
             }
         }
     }
 
-    impl bindings::exports::lachuoi::alt_text::alt::Guest for Component {
-        fn generate(
-            image: Vec<u8>,
-            _mime: String,
-            lang: String,
-            tone: String,
-        ) -> Result<String, bindings::exports::lachuoi::alt_text::alt::Error> {
-            let opts = Options { lang, tone, ..Options::default() };
-            let (url, key) = api_config()
-                .map_err(bindings::exports::lachuoi::alt_text::alt::Error::RequestFailed)?;
-            generate(&image, &opts, |_m, body| post(&url, &key, body)).map_err(classify)
-        }
+    export!(Component);
 
-        fn generate_from_url(
-            url: String,
-            lang: String,
-            tone: String,
-        ) -> Result<String, bindings::exports::lachuoi::alt_text::alt::Error> {
-            let opts = Options { lang, tone, ..Options::default() };
-            let (api_url, key) = api_config()
-                .map_err(bindings::exports::lachuoi::alt_text::alt::Error::RequestFailed)?;
-            generate_url(&url, &opts, |_m, body| post(&api_url, &key, body)).map_err(classify)
+    enum Source {
+        Bytes(Vec<u8>),
+        Url(String),
+    }
+
+    /// Shared: build the request body and POST it, returning parsed alt text.
+    async fn generate_async(src: Source, opts: &Options) -> Result<String, String> {
+        let (api_url, key) = api_config()?;
+        let (image_url, body_check): (String, Option<&[u8]>) = match &src {
+            Source::Url(u) => {
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    return Err(format!("image URL must start with http(s)://: {u}"));
+                }
+                (u.clone(), None)
+            }
+            Source::Bytes(b) => {
+                if b.is_empty() {
+                    return Err("input image is empty".into());
+                }
+                if b.len() > crate::MAX_BYTES {
+                    return Err(format!(
+                        "image is {} bytes, larger than the {} MiB limit",
+                        b.len(),
+                        crate::MAX_BYTES / (1024 * 1024)
+                    ));
+                }
+                let mime = crate::detect_mime(b)
+                    .ok_or("unsupported image format (need JPEG, PNG, GIF, WebP or TIFF)")?;
+                (crate::base64_data_url(mime, b), Some(b))
+            }
+        };
+        let _ = body_check;
+
+        let prompt = crate::build_prompt(&opts.lang, &opts.tone);
+        let body = crate::build_request_body(DEFAULT_MODEL, &image_url, &prompt, opts.max_tokens);
+
+        let headers = vec![
+            ("Authorization".to_string(), format!("Bearer {key}").into_bytes()),
+            ("Content-Type".to_string(), b"application/json".to_vec()),
+            ("Accept".to_string(), b"application/json".to_vec()),
+        ];
+
+        let mut attempt = 0u32;
+        loop {
+            match super::wasi_http::http_request(
+                wasip3::http::types::Method::Post,
+                &api_url,
+                headers.clone(),
+                Some(body.clone().into_bytes()),
+            )
+            .await
+            {
+                Ok((status, bytes)) => {
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| "response was not UTF-8".to_string())?;
+                    if let Err(e) = ensure_success(status, &text) {
+                        if attempt < opts.retries && crate::is_retryable(&e) {
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    return crate::extract_alt_text(&text);
+                }
+                Err(e) if attempt < opts.retries && crate::is_retryable(&e) => {
+                    attempt += 1;
+                    stderr(&format!("image-alt-text: transient error, retrying ({attempt}): {e}\n"))
+                        .await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
-    bindings::export!(Component with_types_in bindings);
-
     fn api_config() -> Result<(String, String), String> {
-        let key = std::env::var("SYNTHETIC_API_KEY")
-            .ok()
+        let mut map = HashMap::new();
+        for (k, v) in cli::environment::get_environment() {
+            map.insert(k, v);
+        }
+        let key = map
+            .get("SYNTHETIC_API_KEY")
             .filter(|k| !k.trim().is_empty())
+            .cloned()
             .ok_or_else(|| "SYNTHETIC_API_KEY is not set".to_string())?;
-        let url = std::env::var("SYNTHETIC_API_URL").unwrap_or_else(|_| API_URL.to_string());
+        let url = map
+            .get("SYNTHETIC_API_URL")
+            .cloned()
+            .unwrap_or_else(|| API_URL.to_string());
         Ok((url, key))
     }
 
-    fn classify(e: String) -> bindings::exports::lachuoi::alt_text::alt::Error {
-        use bindings::exports::lachuoi::alt_text::alt::Error;
+    fn classify(e: String) -> exports::lachuoi::alt_text::alt::Error {
+        use exports::lachuoi::alt_text::alt::Error;
         if e.contains("empty image") {
             Error::EmptyImage
         } else if e.contains("unsupported image format") {
@@ -777,32 +859,37 @@ mod wasm_guest {
         }
     }
 
-    // ---- CLI (`wasi:cli/run`) -------------------------------------------------
+    // ---- CLI parsing + p3 stdio --------------------------------------------
 
-    fn cli() -> Result<(), String> {
+    async fn run_cli() -> Result<(), String> {
+        let args: Vec<String> = cli::environment::get_arguments().into_iter().skip(1).collect();
         let mut input: Option<String> = None;
         let mut opts = Options::default();
         let mut json = false;
 
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].clone();
             let (flag, inline) = match arg.split_once('=') {
-                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
-                _ => (arg.as_str(), None),
+                Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+                _ => (arg.clone(), None),
             };
-            let mut take = |flag: &str| -> Result<String, String> {
+            let mut need = |i: &mut usize| -> Result<String, String> {
                 match &inline {
                     Some(v) => Ok(v.clone()),
-                    None => args.next().ok_or_else(|| format!("{flag} needs a value")),
+                    None => {
+                        *i += 1;
+                        args.get(*i).cloned().ok_or_else(|| format!("{flag} needs a value"))
+                    }
                 }
             };
-            match flag {
+            match flag.as_str() {
                 "-h" | "--help" => {
-                    println!("{HELP}");
+                    stdout(HELP).await;
                     return Ok(());
                 }
                 "-V" | "--version" => {
-                    println!("image-alt-text {}", env!("CARGO_PKG_VERSION"));
+                    stdout(&format!("image-alt-text {}\n", env!("CARGO_PKG_VERSION"))).await;
                     return Ok(());
                 }
                 "--json" => json = true,
@@ -810,17 +897,15 @@ mod wasm_guest {
                     if input.is_some() {
                         return Err("give either a URL or an image path, not both".into());
                     }
-                    input = Some(take("--url")?);
+                    input = Some(need(&mut i)?);
                 }
-                "--lang" => opts.lang = take("--lang")?,
-                "--tone" => opts.tone = take("--tone")?,
+                "--lang" => opts.lang = need(&mut i)?,
+                "--tone" => opts.tone = need(&mut i)?,
                 "--max-tokens" => {
-                    opts.max_tokens =
-                        take("--max-tokens")?.parse().map_err(|_| "--max-tokens expects a number")?
+                    opts.max_tokens = need(&mut i)?.parse().map_err(|_| "--max-tokens expects a number")?
                 }
                 "--retries" => {
-                    opts.retries =
-                        take("--retries")?.parse().map_err(|_| "--retries expects a number")?
+                    opts.retries = need(&mut i)?.parse().map_err(|_| "--retries expects a number")?
                 }
                 s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
                 s => {
@@ -830,69 +915,87 @@ mod wasm_guest {
                     input = Some(s.to_string());
                 }
             }
+            i += 1;
         }
-        let input = input.ok_or("missing image path (use '-' for stdin)")?;
 
-        let (url, key) = api_config()?;
+        let input = input.ok_or("missing image path (use '-' for stdin)")?;
         let lowered = input.to_ascii_lowercase();
         let alt = if lowered.starts_with("http://") || lowered.starts_with("https://") {
-            generate_url(&input, &opts, |_m, body| post(&url, &key, body))
+            generate_async(Source::Url(input), &opts).await
         } else {
-            let bytes = read_image(&input)?;
-            generate(&bytes, &opts, |_m, body| post(&url, &key, body))
+            let bytes = read_input(&input).await?;
+            generate_async(Source::Bytes(bytes), &opts).await
         }?;
 
         if json {
-            println!(
-                "{{\"alt\":{},\"model\":{},\"lang\":{}}}",
+            stdout(&format!(
+                "{{\"alt\":{},\"model\":{},\"lang\":{}}}\n",
                 json_string(&alt),
                 json_string(DEFAULT_MODEL),
                 json_string(&opts.lang)
-            );
+            ))
+            .await;
         } else {
-            println!("{alt}");
+            stdout(&format!("{alt}\n")).await;
         }
         Ok(())
     }
 
-    fn read_image(path: &str) -> Result<Vec<u8>, String> {
-        let mut buf = Vec::new();
+    async fn read_input(path: &str) -> Result<Vec<u8>, String> {
         if path == "-" {
-            std::io::stdin()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("reading stdin: {e}"))?;
+            let (reader, _err) = cli::stdin::read_via_stream();
+            Ok(reader.collect().await)
         } else {
-            let mut f = std::fs::File::open(path).map_err(|e| format!("opening {path}: {e}"))?;
-            f.read_to_end(&mut buf).map_err(|e| format!("reading {path}: {e}"))?;
+            read_file_via_preopen(path).await
         }
-        Ok(buf)
     }
 
-    /// POST via wasi:http (blocking on the async client).
-    fn post(url: &str, api_key: &str, body: &str) -> std::result::Result<String, String> {
-        let headers = vec![
-            ("Authorization".to_string(), format!("Bearer {api_key}").into_bytes()),
-            ("Content-Type".to_string(), b"application/json".to_vec()),
-            ("Accept".to_string(), b"application/json".to_vec()),
-        ];
-        let resp = futures::executor::block_on(wasi_http::http_request(
-            wasi_http_types::http::types::Method::Post,
-            url,
-            headers,
-            Some(body.as_bytes().to_vec()),
-        ))
-        .map_err(|e| {
-            let msg = format!("{e:#}");
-            if msg.contains("failed with status") {
-                msg
+    async fn read_file_via_preopen(path: &str) -> Result<Vec<u8>, String> {
+        use wasip3::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+        let mut last = "no preopened directory matches the path; run with `--dir .`".to_string();
+        for (dir, guest) in wasip3::filesystem::preopens::get_directories() {
+            let guest = guest.trim_end_matches('/');
+            // A preopen's guest path may be "", "/" or "." for the cwd.
+            let at_root = guest.is_empty() || guest == "/" || guest == ".";
+            let rel = if at_root {
+                path.trim_start_matches('/').trim_start_matches("./").to_string()
+            } else if let Some(r) = path.strip_prefix(&format!("{guest}/")) {
+                r.to_string()
             } else {
-                format!("[retryable-network] {msg}")
+                continue;
+            };
+            match dir
+                .open_at(PathFlags::empty(), rel.clone(), OpenFlags::empty(), DescriptorFlags::READ)
+                .await
+            {
+                Ok(file) => {
+                    let (reader, _err) = file.read_via_stream(0);
+                    return Ok(reader.collect().await);
+                }
+                Err(e) => last = format!("open {rel}: {e:?}"),
             }
-        })?;
-        let text = String::from_utf8(resp).map_err(|_| "response was not UTF-8".to_string())?;
-        ensure_success(200, &text)?;
-        Ok(text)
+        }
+        Err(last)
     }
+
+    async fn stdout(s: &str) {
+        let (mut w, r) = wasip3::wit_stream::new::<u8>();
+        let fut = cli::stdout::write_via_stream(r);
+        let _ = w.write_all(s.as_bytes().to_vec()).await;
+        drop(w);
+        let _ = fut.await;
+    }
+
+    async fn stderr(s: &str) {
+        let (mut w, r) = wasip3::wit_stream::new::<u8>();
+        let fut = cli::stderr::write_via_stream(r);
+        let _ = w.write_all(s.as_bytes().to_vec()).await;
+        drop(w);
+        let _ = fut.await;
+    }
+
+    #[allow(dead_code)]
+    fn _assert_stream_types(_: StreamWriter<u8>, _: StreamReader<u8>) {}
 
     const HELP: &str = "image-alt-text — SNS/micro-blog alt text from an image
 
@@ -910,5 +1013,6 @@ OPTIONS:
     -h, --help / -V, --version
 
 ENV: SYNTHETIC_API_KEY (required), SYNTHETIC_API_URL (optional), ALT_DEBUG
-Model: syn:small:vision";
+Model: syn:small:vision
+";
 }

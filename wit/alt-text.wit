@@ -17,24 +17,18 @@ interface alt {
     }
 
     /// Generate alt text from raw image bytes. `mime` may be empty to infer.
-    generate: func(
-        image: list<u8>,
-        mime: string,
-        lang: string,
-        tone: string,
-    ) -> result<string, error>;
+    generate: async func(image: list<u8>, mime: string, lang: string, tone: string)
+        -> result<string, error>;
 
     /// Generate alt text from a remote image URL (the API fetches it).
-    generate-from-url: func(
-        url: string,
-        lang: string,
-        tone: string,
-    ) -> result<string, error>;
+    generate-from-url: async func(url: string, lang: string, tone: string)
+        -> result<string, error>;
 }
 
-/// Exports both the reusable interface and the CLI command, so this one
-/// component can be run (`wasmtime run`) *and* imported by other components.
+/// Exports both the reusable interface and the WASI p3 CLI command, so this
+/// one component can be run (`wasmtime run`) *and* imported by other
+/// components.
 world alt-text {
+    include wasi:cli/command@0.3.0;
     export alt;
-    export wasi:cli/run@0.2.2;
 }
