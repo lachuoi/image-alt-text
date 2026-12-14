@@ -3,3 +3,6 @@
 probe.png
 probe.jpg
 .env
+
+# cargo-component generates this on build
+src/bindings.rs

@@ -3,21 +3,51 @@ name = "image-alt-text"
 version = "0.1.0"
 edition = "2024"
 authors = ["Seungjin Kim <seungjin@duck.com>"]
-description = "Generate SNS / micro-blog alt text from an image using the Synthetic.new vision API (WASI component)."
+description = "SNS / micro-blog alt text from an image via the Synthetic.new vision API. WASI component that exports both a CLI command and a reusable alt-text interface."
 license = "MIT OR Apache-2.0"
+
+# The library IS the component: it exports `wasi:cli/run` (CLI) and
+# `lachuoi:alt-text/alt` (importable by other components).
+[lib]
+name = "image_alt_text"
+crate-type = ["cdylib", "rlib"]
+
+# Native CLI for local use / tests (host only).
+[[bin]]
+name = "image-alt-text"
+path = "src/bin/cli.rs"
+required-features = ["native"]
+
+[features]
+default = []
+native = ["dep:ureq"]
 
 [dependencies]
 anyhow = "1"
-futures = "0.3"
 url = "2"
 async-recursion = "1"
-wasi = "0.13.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ureq = "2"
+ureq = { version = "2", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures = "0.3"
+wasi = "0.13.1"
+wit-bindgen-rt = { version = "0.44", features = ["bitflags"] }
 
 [package.metadata.component]
 package = "component:image-alt-text"
+
+[package.metadata.component.target]
+world = "alt-text"
+
+[package.metadata.component.target.dependencies]
+"wasi:cli" = { path = "wit/deps/cli" }
+"wasi:io" = { path = "wit/deps/io" }
+"wasi:clocks" = { path = "wit/deps/clocks" }
+"wasi:filesystem" = { path = "wit/deps/filesystem" }
+"wasi:random" = { path = "wit/deps/random" }
+"wasi:sockets" = { path = "wit/deps/sockets" }
 
 [profile.release]
 panic = 'abort'

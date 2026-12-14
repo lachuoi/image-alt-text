@@ -9,6 +9,16 @@ It compiles to a **WASI Preview 2 component** (`wasm32-wasip2`) with
 so it runs anywhere with a WASI p2 runtime (verified with
 [`wasmtime`]).
 
+That single component exports **two things**:
+
+- **`wasi:cli/run`** — a normal CLI (`wasmtime run image_alt_text.wasm pic.jpg`).
+- **`lachuoi:alt-text/alt`** — a reusable interface other components can
+  `import` and call directly (`generate`, `generate-from-url`), no
+  subprocess, no stdin/stdout.
+
+So it's both a command you run *and* a library your other wasm components
+compose with (see [Use from another component](#use-from-another-component)).
+
 The model is pinned to **`syn:small:vision`** — fast and cheap, ideal for
 short, frequent alt text.
 
@@ -22,7 +32,7 @@ short, frequent alt text.
 ```sh
 # 1. build the component (release)
 cargo component build --release --target wasm32-wasip2
-#    → target/wasm32-wasip2/release/image-alt-text.wasm
+#    → target/wasm32-wasip2/release/image_alt_text.wasm
 
 # 2. set your key (never passed on the command line)
 export SYNTHETIC_API_KEY=syn_...
@@ -31,7 +41,7 @@ export SYNTHETIC_API_KEY=syn_...
 wasmtime run \
   -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y \
   --dir . \
-  target/wasm32-wasip2/release/image-alt-text.wasm sunset.jpg
+  target/wasm32-wasip2/release/image_alt_text.wasm sunset.jpg
 ```
 
 Or, using the bundled helpers:
@@ -64,7 +74,7 @@ cargo component build --release --target wasm32-wasip2 # release (lto, opt-level
 The artifact is a **component** (not a core module):
 
 ```
-target/wasm32-wasip2/release/image-alt-text.wasm   ~400 KB
+target/wasm32-wasip2/release/image_alt_text.wasm   ~400 KB
 ```
 
 > Note: some `cargo-component` versions print `Creating … target/wasm32-wasip1/…`
@@ -75,11 +85,73 @@ target/wasm32-wasip2/release/image-alt-text.wasm   ~400 KB
 Verify it's a component:
 
 ```sh
-file target/wasm32-wasip2/release/image-alt-text.wasm
+file target/wasm32-wasip2/release/image_alt_text.wasm
 # → WebAssembly (wasm) binary version 0x1000d (component)
 
-wasm-tools component wit target/wasm32-wasip2/release/image-alt-text.wasm
+# Shows both exports: wasi:cli/run@0.2.2 + lachuoi:alt-text/alt@0.1.0
+wasm-tools component wit target/wasm32-wasip2/release/image_alt_text.wasm | grep export
 ```
+
+---
+
+## Use from another component
+
+Because the component exports `lachuoi:alt-text/alt`, another wasm component
+can import and call it directly — true component-to-component linking, no
+subprocess.
+
+**1. The interface** (`wit/alt-text.wit`):
+
+```wit
+package lachuoi:alt-text@0.1.0;
+
+interface alt {
+    variant error {
+        empty-image,
+        unsupported-format,
+        too-large,
+        request-failed(string),
+        no-content(string),
+    }
+    generate: func(image: list<u8>, mime: string, lang: string, tone: string)
+        -> result<string, error>;
+    generate-from-url: func(url: string, lang: string, tone: string)
+        -> result<string, error>;
+}
+```
+
+**2. In a caller component's world**, import it:
+
+```wit
+world caller {
+    import lachuoi:alt-text/alt@0.1.0;   // ← provided by this component
+    export wasi:cli/run@0.2.2;
+}
+```
+
+```rust
+let alt = bindings::lachuoi::alt_text::alt::generate_from_url(
+    "https://example.com/photo.jpg", "en", "concise",
+)?;
+```
+
+**3. Compose** the caller with this component using [`wac`]:
+
+```sh
+wac plug caller.wasm --plug image_alt_text.wasm -o composed.wasm
+wasmtime run -S http -S inherit-network=y -S allow-ip-name-lookup=y \
+  --env SYNTHETIC_API_KEY=$SYNTHETIC_API_KEY composed.wasm https://example.com/photo.jpg
+```
+
+A complete, working caller lives in [`examples/caller/`](examples/caller/);
+run the whole flow with:
+
+```sh
+just demo-compose
+# → CALLER: alt = A rusty brown gear with a large dark gray letter R …
+```
+
+[`wac`]: https://github.com/bytecodealliance/wac
 
 ---
 
@@ -94,7 +166,7 @@ wasmtime run \
   -S allow-ip-name-lookup=y \  # DNS resolution
   -S inherit-env=y \           # pass SYNTHETIC_API_KEY to the guest
   --dir . \                    # preopen the cwd so files can be read
-  target/wasm32-wasip2/release/image-alt-text.wasm <image> [options]
+  target/wasm32-wasip2/release/image_alt_text.wasm <image> [options]
 ```
 
 - **`-S http`** is mandatory — without it every request fails (`Cannot
@@ -197,9 +269,12 @@ Qualities:
 
 | File | Role |
 |------|------|
-| `src/lib.rs` | Transport-agnostic core: MIME sniffing, base64 `data:` URL (or pass-through of a remote URL), prompt, response parsing, retry classification. **18 unit tests.** |
+| `src/lib.rs` | Core (MIME sniffing, `data:`/URL building, prompt, parsing, retry) **plus** the wasm guest that exports `wasi:cli/run` + `lachuoi:alt-text/alt`. **18 unit tests.** |
 | `src/wasi_http.rs` | One request via `wasi:http/outgoing-handler` (redirect-aware; keeps non-default ports in the authority). |
-| `src/main.rs` | CLI: parses args/env, picks local-vs-URL input, reads the image (`std::fs` / stdin via WASI preopens) or passes the URL, calls the core, prints the result. |
+| `src/bin/cli.rs` | Native CLI for the host (`--features native`): uses `ureq`. Same core. |
+| `wit/alt-text.wit` | The `lachuoi:alt-text/alt` interface + world (exports `alt` and `wasi:cli/run`). |
+| `examples/caller/` | A component that imports `alt` and calls it; composed via `wac`. |
+| `src/bindings.rs` | Generated by `cargo component` at build time (git-ignored). |
 
 Request shape (OpenAI-compatible):
 
@@ -229,9 +304,13 @@ Authorization: Bearer $SYNTHETIC_API_KEY
 
 ### Native testing path
 
-`src/main.rs` also compiles for the host: on non-wasm targets the transport
-switches to blocking `ureq`, so `cargo test --lib` and local runs work
-without a wasm runtime. (Only the `wasi_http` path is wasm-specific.)
+The core is transport-agnostic. `src/bin/cli.rs` builds a native binary that
+uses blocking `ureq`, so `cargo test --lib` (the core tests) and local runs
+work without a wasm runtime:
+
+```sh
+cargo build --bin image-alt-text --features native --target x86_64-unknown-linux-gnu
+```
 
 ---
 

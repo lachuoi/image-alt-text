@@ -690,3 +690,225 @@ mod tests {
         assert!(build_prompt("auto", "concise").contains("same language"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// WASM component guest: exports BOTH `wasi:cli/run` (CLI) and
+// `lachuoi:alt-text/alt` (reusable library interface). Generated bindings live
+// in `src/bindings.rs`, produced by `cargo component`.
+// ---------------------------------------------------------------------------
+#[cfg(target_arch = "wasm32")]
+#[allow(warnings)]
+mod bindings;
+#[cfg(target_arch = "wasm32")]
+mod wasi_http;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_guest {
+    use std::io::Read;
+
+    use crate::{ensure_success, generate, generate_url, json_string, Options, API_URL, DEFAULT_MODEL};
+
+    use crate::bindings;
+    use crate::wasi_http;
+    use wasi as wasi_http_types;
+
+    struct Component;
+
+    impl bindings::exports::wasi::cli::run::Guest for Component {
+        fn run() -> Result<(), ()> {
+            match cli() {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    eprintln!("image-alt-text: {e}");
+                    Err(())
+                }
+            }
+        }
+    }
+
+    impl bindings::exports::lachuoi::alt_text::alt::Guest for Component {
+        fn generate(
+            image: Vec<u8>,
+            _mime: String,
+            lang: String,
+            tone: String,
+        ) -> Result<String, bindings::exports::lachuoi::alt_text::alt::Error> {
+            let opts = Options { lang, tone, ..Options::default() };
+            let (url, key) = api_config()
+                .map_err(bindings::exports::lachuoi::alt_text::alt::Error::RequestFailed)?;
+            generate(&image, &opts, |_m, body| post(&url, &key, body)).map_err(classify)
+        }
+
+        fn generate_from_url(
+            url: String,
+            lang: String,
+            tone: String,
+        ) -> Result<String, bindings::exports::lachuoi::alt_text::alt::Error> {
+            let opts = Options { lang, tone, ..Options::default() };
+            let (api_url, key) = api_config()
+                .map_err(bindings::exports::lachuoi::alt_text::alt::Error::RequestFailed)?;
+            generate_url(&url, &opts, |_m, body| post(&api_url, &key, body)).map_err(classify)
+        }
+    }
+
+    bindings::export!(Component with_types_in bindings);
+
+    fn api_config() -> Result<(String, String), String> {
+        let key = std::env::var("SYNTHETIC_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| "SYNTHETIC_API_KEY is not set".to_string())?;
+        let url = std::env::var("SYNTHETIC_API_URL").unwrap_or_else(|_| API_URL.to_string());
+        Ok((url, key))
+    }
+
+    fn classify(e: String) -> bindings::exports::lachuoi::alt_text::alt::Error {
+        use bindings::exports::lachuoi::alt_text::alt::Error;
+        if e.contains("empty image") {
+            Error::EmptyImage
+        } else if e.contains("unsupported image format") {
+            Error::UnsupportedFormat
+        } else if e.contains("larger than") {
+            Error::TooLarge
+        } else if e.contains("content") || e.contains("empty alt") {
+            Error::NoContent(e)
+        } else {
+            Error::RequestFailed(e)
+        }
+    }
+
+    // ---- CLI (`wasi:cli/run`) -------------------------------------------------
+
+    fn cli() -> Result<(), String> {
+        let mut input: Option<String> = None;
+        let mut opts = Options::default();
+        let mut json = false;
+
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            let mut take = |flag: &str| -> Result<String, String> {
+                match &inline {
+                    Some(v) => Ok(v.clone()),
+                    None => args.next().ok_or_else(|| format!("{flag} needs a value")),
+                }
+            };
+            match flag {
+                "-h" | "--help" => {
+                    println!("{HELP}");
+                    return Ok(());
+                }
+                "-V" | "--version" => {
+                    println!("image-alt-text {}", env!("CARGO_PKG_VERSION"));
+                    return Ok(());
+                }
+                "--json" => json = true,
+                "--url" => {
+                    if input.is_some() {
+                        return Err("give either a URL or an image path, not both".into());
+                    }
+                    input = Some(take("--url")?);
+                }
+                "--lang" => opts.lang = take("--lang")?,
+                "--tone" => opts.tone = take("--tone")?,
+                "--max-tokens" => {
+                    opts.max_tokens =
+                        take("--max-tokens")?.parse().map_err(|_| "--max-tokens expects a number")?
+                }
+                "--retries" => {
+                    opts.retries =
+                        take("--retries")?.parse().map_err(|_| "--retries expects a number")?
+                }
+                s if s.starts_with("--") => return Err(format!("unknown option: {s}")),
+                s => {
+                    if input.is_some() {
+                        return Err(format!("unexpected extra argument: {s}"));
+                    }
+                    input = Some(s.to_string());
+                }
+            }
+        }
+        let input = input.ok_or("missing image path (use '-' for stdin)")?;
+
+        let (url, key) = api_config()?;
+        let lowered = input.to_ascii_lowercase();
+        let alt = if lowered.starts_with("http://") || lowered.starts_with("https://") {
+            generate_url(&input, &opts, |_m, body| post(&url, &key, body))
+        } else {
+            let bytes = read_image(&input)?;
+            generate(&bytes, &opts, |_m, body| post(&url, &key, body))
+        }?;
+
+        if json {
+            println!(
+                "{{\"alt\":{},\"model\":{},\"lang\":{}}}",
+                json_string(&alt),
+                json_string(DEFAULT_MODEL),
+                json_string(&opts.lang)
+            );
+        } else {
+            println!("{alt}");
+        }
+        Ok(())
+    }
+
+    fn read_image(path: &str) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        if path == "-" {
+            std::io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("reading stdin: {e}"))?;
+        } else {
+            let mut f = std::fs::File::open(path).map_err(|e| format!("opening {path}: {e}"))?;
+            f.read_to_end(&mut buf).map_err(|e| format!("reading {path}: {e}"))?;
+        }
+        Ok(buf)
+    }
+
+    /// POST via wasi:http (blocking on the async client).
+    fn post(url: &str, api_key: &str, body: &str) -> std::result::Result<String, String> {
+        let headers = vec![
+            ("Authorization".to_string(), format!("Bearer {api_key}").into_bytes()),
+            ("Content-Type".to_string(), b"application/json".to_vec()),
+            ("Accept".to_string(), b"application/json".to_vec()),
+        ];
+        let resp = futures::executor::block_on(wasi_http::http_request(
+            wasi_http_types::http::types::Method::Post,
+            url,
+            headers,
+            Some(body.as_bytes().to_vec()),
+        ))
+        .map_err(|e| {
+            let msg = format!("{e:#}");
+            if msg.contains("failed with status") {
+                msg
+            } else {
+                format!("[retryable-network] {msg}")
+            }
+        })?;
+        let text = String::from_utf8(resp).map_err(|_| "response was not UTF-8".to_string())?;
+        ensure_success(200, &text)?;
+        Ok(text)
+    }
+
+    const HELP: &str = "image-alt-text — SNS/micro-blog alt text from an image
+
+USAGE:
+    image-alt-text <image-or-url> [options]
+    cat pic.jpg | image-alt-text - [options]
+
+OPTIONS:
+    --url <https://…>    Treat the input as a remote image URL
+    --lang <code|auto>   Output language (en, ko, ja, …) or `auto`. Default: en
+    --tone <concise|detailed|playful>          Default: concise
+    --max-tokens <n>     Max completion tokens. Default: 2048
+    --retries <n>        Extra attempts on transient errors. Default: 3
+    --json               Emit {\"alt\":..,\"model\":..,\"lang\":..}
+    -h, --help / -V, --version
+
+ENV: SYNTHETIC_API_KEY (required), SYNTHETIC_API_URL (optional), ALT_DEBUG
+Model: syn:small:vision";
+}

@@ -1,0 +1,40 @@
+package lachuoi:alt-text@0.1.0;
+
+/// Reusable alt-text generation interface for other components.
+interface alt {
+    /// Error returned by generation.
+    variant error {
+        /// The image bytes were empty.
+        empty-image,
+        /// The image format is not one of JPEG/PNG/GIF/WebP/TIFF.
+        unsupported-format,
+        /// The image exceeded the size limit.
+        too-large,
+        /// The request or API failed (message included).
+        request-failed(string),
+        /// The model returned no usable text.
+        no-content(string),
+    }
+
+    /// Generate alt text from raw image bytes. `mime` may be empty to infer.
+    generate: func(
+        image: list<u8>,
+        mime: string,
+        lang: string,
+        tone: string,
+    ) -> result<string, error>;
+
+    /// Generate alt text from a remote image URL (the API fetches it).
+    generate-from-url: func(
+        url: string,
+        lang: string,
+        tone: string,
+    ) -> result<string, error>;
+}
+
+/// Exports both the reusable interface and the CLI command, so this one
+/// component can be run (`wasmtime run`) *and* imported by other components.
+world alt-text {
+    export alt;
+    export wasi:cli/run@0.2.2;
+}

@@ -4,14 +4,9 @@
 // vision API (`syn:small:vision`). Built as a WASI component with
 // `cargo component build` and run with wasmtime.
 
-#[cfg(target_arch = "wasm32")]
-mod wasi_http;
-
 use std::io::Read;
 
 use anyhow::{anyhow, Result};
-#[cfg(target_arch = "wasm32")]
-use wasi as bindings;
 
 use image_alt_text::{ensure_success, generate, json_string, Options, API_URL, DEFAULT_MODEL};
 
@@ -128,38 +123,7 @@ fn read_image(path: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Perform the POST synchronously. On wasm this drives the async wasi:http
-/// client; on the host it uses the blocking `ureq` client so the same code
-/// path is testable without a wasm runtime.
-#[cfg(target_arch = "wasm32")]
-fn request_blocking(url: &str, api_key: &str, body: &str) -> std::result::Result<String, String> {
-    let headers = vec![
-        ("Authorization".to_string(), format!("Bearer {api_key}").into_bytes()),
-        ("Content-Type".to_string(), b"application/json".to_vec()),
-        ("Accept".to_string(), b"application/json".to_vec()),
-    ];
-    let resp = futures::executor::block_on(wasi_http::http_request(
-        bindings::http::types::Method::Post,
-        url,
-        headers,
-        Some(body.as_bytes().to_vec()),
-    ))
-    // wasi_http rejects non-2xx with a "... failed with status NNN ..." message
-    // (a real HTTP error, already classified by `is_retryable`); anything else
-    // is a transport/network failure and is retryable.
-    .map_err(|e| {
-        let msg = format!("{e:#}");
-        if msg.contains("failed with status") {
-            msg
-        } else {
-            format!("[retryable-network] {msg}")
-        }
-    })?;
-    let text = String::from_utf8(resp).map_err(|_| "response was not UTF-8".to_string())?;
-    Ok(text)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
+/// Perform the POST with the blocking `ureq` client.
 fn request_blocking(url: &str, api_key: &str, body: &str) -> std::result::Result<String, String> {
     let resp = ureq::post(url)
         .set("Authorization", &format!("Bearer {api_key}"))
@@ -209,3 +173,4 @@ ENV:
     ALT_DEBUG            Print the raw API response (debugging).
 
 Model: syn:small:vision";
+
