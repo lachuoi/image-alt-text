@@ -1,0 +1,6 @@
+[build]
+target = "wasm32-wasip2"
+
+# Allows `cargo run -- <image>`: wasmtime with outbound HTTPS + cwd preopened.
+[target.wasm32-wasip2]
+runner = "wasmtime run --dir . -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y --"

@@ -1,0 +1,272 @@
+# image-alt-text
+
+Generate **alt text** for an image — the kind you paste into an SNS or
+micro-blog post (Mastodon, Bluesky, X, Instagram, blog captions) — using
+the [Synthetic.new](https://dev.synthetic.new/docs/api/overview) vision API.
+
+It compiles to a **WASI Preview 2 component** (`wasm32-wasip2`) with
+[`cargo-component`] and talks HTTPS through `wasi:http/outgoing-handler`,
+so it runs anywhere with a WASI p2 runtime (verified with
+[`wasmtime`]).
+
+The model is pinned to **`syn:small:vision`** — fast and cheap, ideal for
+short, frequent alt text.
+
+[`cargo-component`]: https://github.com/bytecodealliance/cargo-component
+[`wasmtime`]: https://wasmtime.dev
+
+---
+
+## Quick start
+
+```sh
+# 1. build the component (release)
+cargo component build --release --target wasm32-wasip2
+#    → target/wasm32-wasip2/release/image-alt-text.wasm
+
+# 2. set your key (never passed on the command line)
+export SYNTHETIC_API_KEY=syn_...
+
+# 3. run
+wasmtime run \
+  -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y \
+  --dir . \
+  target/wasm32-wasip2/release/image-alt-text.wasm sunset.jpg
+```
+
+Or, using the bundled helpers:
+
+```sh
+SYNTHETIC_API_KEY=syn_... just run sunset.jpg
+SYNTHETIC_API_KEY=syn_... cat meme.webp | just pipe --lang ko
+```
+
+---
+
+## Requirements
+
+| Tool | Why | Install |
+|------|-----|---------|
+| Rust + `wasm32-wasip2` target | compile the component | `rustup target add wasm32-wasip2` |
+| [`cargo-component`] | build WASI p2 components | `cargo install cargo-component --locked` |
+| [`wasmtime`] | run the component | https://wasmtime.dev |
+| `just` (optional) | task runner | `cargo install just` |
+
+---
+
+## Build
+
+```sh
+cargo component build --target wasm32-wasip2           # debug
+cargo component build --release --target wasm32-wasip2 # release (lto, opt-level=z)
+```
+
+The artifact is a **component** (not a core module):
+
+```
+target/wasm32-wasip2/release/image-alt-text.wasm   ~400 KB
+```
+
+> Note: some `cargo-component` versions print `Creating … target/wasm32-wasip1/…`
+> in the log even though they write the real file under `target/wasm32-wasip2/`.
+> Trust the `wasm32-wasip2/` path and `file …` reporting
+> `WebAssembly … (component)`.
+
+Verify it's a component:
+
+```sh
+file target/wasm32-wasip2/release/image-alt-text.wasm
+# → WebAssembly (wasm) binary version 0x1000d (component)
+
+wasm-tools component wit target/wasm32-wasip2/release/image-alt-text.wasm
+```
+
+---
+
+## Run
+
+The runner needs four wasmtime flags:
+
+```sh
+wasmtime run \
+  -S http \                    # enable outbound HTTPS (wasi:http)
+  -S inherit-network=y \       # let the guest dial the network
+  -S allow-ip-name-lookup=y \  # DNS resolution
+  -S inherit-env=y \           # pass SYNTHETIC_API_KEY to the guest
+  --dir . \                    # preopen the cwd so files can be read
+  target/wasm32-wasip2/release/image-alt-text.wasm <image> [options]
+```
+
+- **`-S http`** is mandatory — without it every request fails (`Cannot
+  enable wasi-http for core wasm modules` happens only for *core* modules;
+  this tool is a *component*, so `-S http` is accepted).
+- **`--dir .`** is needed for a file-path argument. WASI has no ambient
+  filesystem access. Use `--dir /path/to/images` and a path relative to it,
+  or feed bytes on **stdin** (`-`), which needs no `--dir`.
+- **`-S inherit-env=y`** forwards `SYNTHETIC_API_KEY`; alternatively pass
+  `--env SYNTHETIC_API_KEY=…` to wasmtime.
+
+### Via `just`
+
+```sh
+just run pic.jpg                         # debug build + run
+just run pic.jpg --lang ko --tone detailed
+just run-release pic.jpg --json
+cat pic.jpg | just pipe --lang en
+```
+
+### Via `cargo run`
+
+`.cargo/config.toml` sets a wasmtime runner, so:
+
+```sh
+cargo run -- pic.jpg --lang ko
+```
+
+---
+
+## Usage
+
+```text
+image-alt-text <image-or-url> [options]
+cat pic.jpg | image-alt-text - [options]
+
+<image-or-url> is a local path, `-` for stdin, or an `http(s)://` URL
+(the URL form has the API fetch the image directly — no download).
+
+OPTIONS:
+  --url <https://…>       Treat the input as a remote image URL
+  --lang <code|auto>      Output language (en, ko, ja, …) or `auto` to follow
+                          text in the image. Default: en
+  --tone <concise|detailed|playful>
+                          Alt-text style. Default: concise
+  --max-tokens <n>        Max completion tokens. Default: 2048
+  --retries <n>           Extra attempts on transient 5xx/network errors.
+                          Default: 3
+  --json                  Emit {"alt":..,"model":..,"lang":..}
+  -h, --help              Show help
+  -V, --version           Show version
+
+ENV:
+  SYNTHETIC_API_KEY       Required. Your Synthetic.new API key.
+  SYNTHETIC_API_URL       Optional endpoint override (testing).
+  ALT_DEBUG               Print the raw API response (debugging).
+
+Flags accept both `--flag value` and `--flag=value`.
+```
+
+### Examples
+
+```sh
+# Local file (default output is English)
+image-alt-text sunset.jpg
+# A golden sunset over calm water, silhouetted hills in the distance.
+
+# Remote image — the API fetches the URL itself
+image-alt-text https://example.com/photo.jpg
+image-alt-text --url https://example.com/photo.jpg
+
+# Other language / style
+image-alt-text photo.png --lang ko --tone detailed
+# 붉은 노을이 지는 해변에서 사람들이 산책하는 모습...
+
+# stdin + JSON
+cat meme.webp | image-alt-text - --json
+# {"alt":"A cat sitting in a tiny chair…","model":"syn:small:vision","lang":"en"}
+```
+
+Qualities:
+
+- One concise sentence by default; `--tone detailed|playful` for other styles.
+- **Default language is English.** `--lang ko|en|ja|…` to force one, or
+  `--lang auto` to follow text visible in the image.
+- Auto-detects **JPEG / PNG / GIF / WebP / TIFF** from magic bytes and sends
+  a `data:` URL — no separate upload step.
+- **Two input modes**: local image (file path / stdin, sent as a base64
+  `data:` URL) or a remote **`https://` URL** (the API fetches it). A URL is
+  recognized automatically as the positional argument, or via `--url`.
+- Strips "Photo of…" preambles and wrapping quotes; caps output at 512 chars.
+- **Automatic retry** on transient `5xx` / `429` / `408` / network errors
+  (up to `--retries`, default 3, with backoff). `4xx` client errors are not
+  retried.
+- The API key is read only from the environment — never argv, never baked in.
+
+---
+
+## How it works
+
+| File | Role |
+|------|------|
+| `src/lib.rs` | Transport-agnostic core: MIME sniffing, base64 `data:` URL (or pass-through of a remote URL), prompt, response parsing, retry classification. **18 unit tests.** |
+| `src/wasi_http.rs` | One request via `wasi:http/outgoing-handler` (redirect-aware; keeps non-default ports in the authority). |
+| `src/main.rs` | CLI: parses args/env, picks local-vs-URL input, reads the image (`std::fs` / stdin via WASI preopens) or passes the URL, calls the core, prints the result. |
+
+Request shape (OpenAI-compatible):
+
+```jsonc
+POST https://api.synthetic.new/openai/v1/chat/completions
+Authorization: Bearer $SYNTHETIC_API_KEY
+{
+  "model": "syn:small:vision",
+  "max_tokens": 2048,
+  "messages": [
+    {"role": "system", "content": "You are a precise accessibility assistant."},
+    {"role": "user", "content": [
+      {"type": "text", "text": "<alt-text prompt>"},
+      // local image:   "url": "data:image/jpeg;base64,..."
+      // remote image:  "url": "https://example.com/photo.jpg"
+      {"type": "image_url", "image_url": {"url": "<data: or https:>"}}
+    ]}
+  ]
+}
+```
+
+> `syn:small:vision` resolves to a **reasoning** model. It spends part of
+> the token budget on hidden `reasoning` before writing `content`, so
+> `max_tokens` needs headroom (default 2048). Too-small values truncate the
+> answer to empty — the tool will tell you to raise `--max-tokens` if it sees
+> `finish_reason: "length"`.
+
+### Native testing path
+
+`src/main.rs` also compiles for the host: on non-wasm targets the transport
+switches to blocking `ureq`, so `cargo test --lib` and local runs work
+without a wasm runtime. (Only the `wasi_http` path is wasm-specific.)
+
+---
+
+## Tests
+
+```sh
+just test            # == cargo test --lib
+```
+
+Covers: RFC 4648 base64 vectors, MIME magic-byte detection, JSON/content
+parsing with escape + surrogate decoding, preamble/quote stripping,
+length-bounded truncation, chunked HTTP decoding, non-2xx rejection, and
+request-body construction.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---------|-----|
+| `Cannot enable wasi-http for core wasm modules` | You're running a **core** `.wasm`. Build a **component** (`cargo component build`, not plain `cargo build`) and run the `target/wasm32-wasip2/…` file. |
+| `opening …: No such file or directory` | Add `--dir .` (or `--dir <image dir>`), or pipe the bytes on stdin. |
+| request hangs / `connection refused` | Add `-S http -S inherit-network=y -S allow-ip-name-lookup=y`. |
+| `SYNTHETIC_API_KEY is not set` | `export SYNTHETIC_API_KEY=…` **and** `-S inherit-env=y` (or `--env SYNTHETIC_API_KEY=…`). |
+| `HTTP … failed with status 401` | Bad/missing key. |
+| `HTTP … failed with status 400: Failed to download file: 404/400 …` | The API couldn't fetch your **URL** (wrong link, or a host that blocks bots like some Wikimedia thumb sizes). Use a direct image URL or download it locally. |
+| `500 … media fetch … r2.cloudflarestorage.com … timed out` | Upstream flake: Synthetic re-uploads your image to R2 and occasionally can't fetch it back in time. **Retried automatically** (5xx); if it still fails, retry later or downscale the image. |
+| `model ran out of tokens before producing alt text` | Reasoning model truncated. Raise `--max-tokens` (e.g. `4096`). |
+| `--lang=ko: unknown option` (old builds) | Rebuild; current versions accept both `--lang ko` and `--lang=ko`. |
+| `could not find assistant content` (old builds) | Was the truncated-reasoning bug; current versions raise `--max-tokens` and report truncation clearly. Set `ALT_DEBUG=1` to see the raw response. |
+| `unsupported image format` | Only JPEG, PNG, GIF, WebP, TIFF are supported. |
+| Retrying a URL: `4xx` is **not** retried | Only `5xx`/`429`/`408` and network errors retry. A `400` means the request/URL is bad. |
+
+---
+
+## License
+
+MIT OR Apache-2.0
