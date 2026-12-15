@@ -19,6 +19,8 @@ interface alt {
     /// Generate alt text from raw image bytes. `mime` may be empty to infer;
     /// `provider` is `"synthetic"` (default model `syn:small:vision`) or
     /// `"gemini"` (`gemini-3.5-flash-lite`), or empty for the default.
+    /// The returned text ends with the attribution note, e.g.
+    /// `A red mug. (via Synthetic.new · syn:small:vision)`.
     generate: async func(
         image: list<u8>, mime: string, provider: string, lang: string, tone: string
     )
@@ -27,6 +29,7 @@ interface alt {
     /// Generate alt text from a remote image URL. With `synthetic` the API
     /// fetches the URL; with `gemini` the component downloads it and sends
     /// inline bytes (Gemini's external-URL fetching is unreliable).
+    /// The returned text ends with the attribution note (see `generate`).
     generate-from-url: async func(
         url: string, provider: string, lang: string, tone: string
     )

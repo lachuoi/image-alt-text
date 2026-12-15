@@ -32,11 +32,13 @@ unreliable on current models, so for `gemini` the CLI/component **downloads**
 a remote URL (following redirects) and sends inline bytes. Gemini accepts
 JPEG / PNG / WebP (GIF / TIFF are rejected with a clear error).
 
-Plain-text output ends with a friendly attribution note naming the model that
-wrote it, e.g. `A rusty brown gear with a large letter R (via Synthetic.new ·
+Alt text ends with a friendly attribution note naming the model that wrote it,
+e.g. `A rusty brown gear with a large letter R (via Synthetic.new ·
 syn:small:vision)`. It reflects the effective model, so a `--model` override
-appears there too. `--json` keeps the fact separate: `alt` is the bare text and
-`provider` / `model` are their own fields.
+appears there too. **Plain-text CLI output and the `lachuoi:alt-text/alt`
+interface (`generate` / `generate-from-url`) both include the note**, so
+composed callers get the same text as the CLI. `--json` keeps the fact
+separate: `alt` is the bare text and `provider` / `model` are their own fields.
 
 [`wit-bindgen`]: https://github.com/bytecodealliance/wit-bindgen
 [`wasip3`]: https://crates.io/crates/wasip3
@@ -128,6 +130,8 @@ interface alt {
         no-content(string),
     }
     // provider: "synthetic" | "gemini" ("" = synthetic, the default)
+    // Both functions return the alt text with the attribution note appended,
+    // e.g. "A red mug. (via Synthetic.new · syn:small:vision)".
     generate: async func(
         image: list<u8>, mime: string, provider: string, lang: string, tone: string
     ) -> result<string, error>;
