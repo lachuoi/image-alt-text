@@ -1,6 +1,6 @@
 [package]
 name = "image-alt-text"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 authors = ["Seungjin Kim <seungjin@duck.com>"]
 description = "SNS / micro-blog alt text from an image via the Synthetic.new vision API. WASI p3 component that exports both a CLI command and a reusable alt-text interface."
