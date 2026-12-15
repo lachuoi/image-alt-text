@@ -288,6 +288,42 @@ Qualities:
 
 ---
 
+## Releases & integrity
+
+Each release ships three GitHub assets, produced by `just release <version>`:
+
+| Asset | Purpose |
+|-------|---------|
+| `image_alt_text-vX.Y.Z.wasm` | the component |
+| `SHA256SUMS` | coreutils format (`sha256sum -c` / `shasum -a 256 -c`) |
+| `manifest.json` | machine-readable: sha256, size, exports, host requirements, build provenance |
+
+Verify a download:
+
+```sh
+just release-verify image_alt_text-v0.1.1.wasm
+# or, by hand:
+sha256sum -c SHA256SUMS && wasm-tools validate --features component-model \
+  image_alt_text-v0.1.1.wasm
+```
+
+**Reproducible builds.** `rust-toolchain.toml` pins the compiler and
+`.cargo/rustflags` remaps crate/std/checkout paths out of the wasm, so the
+published `sha256` can be reproduced: `git checkout vX.Y.Z && just release X.Y.Z`
+should print the same hash (no `dist/` is committed). The manifest's
+`requires.wasmtime` (`>=48`) and `flags` (`-S p3 -S http`) tell consumers how to
+instantiate the component.
+
+Cut a release:
+
+```sh
+# bump `version` in Cargo.toml, commit, then:
+just release 0.1.1            # build + verify + stage dist/v0.1.1/ (dry run)
+just release 0.1.1 --publish  # tag, push, and `gh release create` the assets
+```
+
+---
+
 ## How it works
 
 | File | Role |

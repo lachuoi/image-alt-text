@@ -54,5 +54,15 @@ demo-compose: build
       --env "GEMINI_API_KEY=${GEMINI_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^GEMINI_API_KEY=//p')}" \
       examples/caller/composed.wasm "https://www.rust-lang.org/logos/rust-logo-512x512.png"
 
+# Cut a release: build reproducibly, write dist/<tag>/{asset,SHA256SUMS,manifest.json}.
+#   just release 0.1.1            # dry run (local)
+#   just release 0.1.1 --publish  # tag + push + gh release create
+release version *flags:
+    ./scripts/release.sh {{version}} {{flags}}
+
+# Verify a downloaded release asset (sha256 + component exports).
+release-verify asset:
+    ./scripts/verify-release.sh {{asset}}
+
 clean:
     cargo clean

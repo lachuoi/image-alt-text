@@ -1,0 +1,5 @@
+# Pinned so release artifacts are reproducible by anyone with the same
+# toolchain. Bump deliberately (and re-cut a release) when upgrading.
+[toolchain]
+channel = "nightly-2026-12-06"
+targets = ["wasm32-wasip3", "x86_64-unknown-linux-gnu"]

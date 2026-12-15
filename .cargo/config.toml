@@ -1,2 +1,5 @@
+# `just release` builds with the flags in `.cargo/rustflags` so the wasm does
+# not embed machine-specific paths (crates/, std/, this checkout). That keeps
+# the published sha256 reproducible on any host with the pinned toolchain.
 [build]
 target = "wasm32-wasip3"

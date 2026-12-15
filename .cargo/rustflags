@@ -1,0 +1,3 @@
+--remap-path-prefix=${IMAGE_ALT_TEXT_REPRO_CARGO_HOME}=/cargo
+--remap-path-prefix=${IMAGE_ALT_TEXT_REPRO_RUSTUP_HOME}=/rust
+--remap-path-prefix=${IMAGE_ALT_TEXT_REPRO_PWD}=/src
