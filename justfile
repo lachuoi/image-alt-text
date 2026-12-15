@@ -26,16 +26,18 @@ build-release:
 build-native:
     cargo build --bin image-alt-text --features native --target x86_64-unknown-linux-gnu
 
-# Run the CLI component:  just run <image-or-url> [--lang ko]
+# Run the CLI component:  just run <image-or-url> [--provider gemini] [--lang ko]
 run image *flags: build
     @wasmtime run {{wt}} \
       --env "SYNTHETIC_API_KEY=${SYNTHETIC_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^SYNTHETIC_API_KEY=//p')}" \
+      --env "GEMINI_API_KEY=${GEMINI_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^GEMINI_API_KEY=//p')}" \
       {{wasm}} {{image}} {{flags}}
 
-# Alt text from stdin:  cat pic.jpg | just pipe --lang ko
+# Alt text from stdin:  cat pic.jpg | just pipe --provider gemini --lang ko
 pipe *flags: build
     @wasmtime run -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y \
       --env "SYNTHETIC_API_KEY=${SYNTHETIC_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^SYNTHETIC_API_KEY=//p')}" \
+      --env "GEMINI_API_KEY=${GEMINI_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^GEMINI_API_KEY=//p')}" \
       {{wasm}} - {{flags}}
 
 # Show the component's exported world (CLI + alt interface)
@@ -49,6 +51,7 @@ demo-compose: build
       --plug {{wasm}} -o examples/caller/composed.wasm
     @wasmtime run {{wt}} \
       --env "SYNTHETIC_API_KEY=${SYNTHETIC_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^SYNTHETIC_API_KEY=//p')}" \
+      --env "GEMINI_API_KEY=${GEMINI_API_KEY:-$(micra api-key 2>/dev/null | sed -n 's/^GEMINI_API_KEY=//p')}" \
       examples/caller/composed.wasm "https://www.rust-lang.org/logos/rust-logo-512x512.png"
 
 clean:

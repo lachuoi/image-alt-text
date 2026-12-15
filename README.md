@@ -2,7 +2,8 @@
 
 Generate **alt text** for an image — the kind you paste into an SNS or
 micro-blog post (Mastodon, Bluesky, X, Instagram, blog captions) — using
-the [Synthetic.new](https://dev.synthetic.new/docs/api/overview) vision API.
+the [Synthetic.new](https://dev.synthetic.new/docs/api/overview) or
+[Google Gemini](https://ai.google.dev/gemini-api/docs) vision API.
 
 It compiles to a **WASI Preview 3 component** (`wasm32-wasip3`) with
 [`wit-bindgen`] on the [`wasip3`] bindings crate, and talks HTTPS through
@@ -19,8 +20,17 @@ That single component exports **two things**:
 So it's both a command you run *and* a library your other wasm components
 compose with (see [Use from another component](#use-from-another-component)).
 
-The model is pinned to **`syn:small:vision`** — fast and cheap, ideal for
-short, frequent alt text.
+Two providers, selected with `--provider` (**Synthetic is the default**):
+
+| `--provider` | Default model | Key | Input sent to the API |
+|---|---|---|---|
+| `synthetic` | `syn:small:vision` | `SYNTHETIC_API_KEY` | base64 `data:` URL (local) / URL (remote) |
+| `gemini` | `gemini-3.5-flash-lite` | `GEMINI_API_KEY` | inline base64 bytes (both cases) |
+
+Override the model with `--model <id>`. Gemini's external-URL fetching is
+unreliable on current models, so for `gemini` the CLI/component **downloads**
+a remote URL (following redirects) and sends inline bytes. Gemini accepts
+JPEG / PNG / WebP (GIF / TIFF are rejected with a clear error).
 
 [`wit-bindgen`]: https://github.com/bytecodealliance/wit-bindgen
 [`wasip3`]: https://crates.io/crates/wasip3
@@ -36,7 +46,8 @@ cargo build --lib --release --target wasm32-wasip3
 #    → target/wasm32-wasip3/release/image_alt_text.wasm
 
 # 2. set your key (never passed on the command line)
-export SYNTHETIC_API_KEY=syn_...
+export SYNTHETIC_API_KEY=syn_...     # default provider
+# export GEMINI_API_KEY=...          # for --provider gemini
 
 # 3. run
 wasmtime run \
@@ -49,6 +60,7 @@ Or, using the bundled helpers:
 
 ```sh
 SYNTHETIC_API_KEY=syn_... just run sunset.jpg
+GEMINI_API_KEY=... just run sunset.jpg --provider gemini
 SYNTHETIC_API_KEY=syn_... cat meme.webp | just pipe --lang ko
 ```
 
@@ -109,10 +121,13 @@ interface alt {
         request-failed(string),
         no-content(string),
     }
-    generate: async func(image: list<u8>, mime: string, lang: string, tone: string)
-        -> result<string, error>;
-    generate-from-url: async func(url: string, lang: string, tone: string)
-        -> result<string, error>;
+    // provider: "synthetic" | "gemini" ("" = synthetic, the default)
+    generate: async func(
+        image: list<u8>, mime: string, provider: string, lang: string, tone: string
+    ) -> result<string, error>;
+    generate-from-url: async func(
+        url: string, provider: string, lang: string, tone: string
+    ) -> result<string, error>;
 }
 ```
 
@@ -127,7 +142,7 @@ world caller {
 
 ```rust
 let alt = bindings::lachuoi::alt_text::alt::generate_from_url(
-    "https://example.com/photo.jpg", "en", "concise",
+    "https://example.com/photo.jpg", "gemini", "en", "concise",
 )?;
 ```
 
@@ -136,8 +151,11 @@ let alt = bindings::lachuoi::alt_text::alt::generate_from_url(
 ```sh
 wac plug caller.wasm --plug image_alt_text.wasm -o composed.wasm
 wasmtime run -S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y \
-  --env SYNTHETIC_API_KEY=$SYNTHETIC_API_KEY composed.wasm https://example.com/photo.jpg
+  --env GEMINI_API_KEY=$GEMINI_API_KEY composed.wasm https://example.com/photo.jpg gemini
 ```
+
+(the composed caller takes `<url> [provider]`; pass `--env SYNTHETIC_API_KEY`
+when using the default provider.)
 
 A complete, working caller lives in [`examples/caller/`](examples/caller/);
 run the whole flow with:
@@ -161,7 +179,7 @@ wasmtime run \
   -S http \                    # enable outbound HTTPS (wasi:http)
   -S inherit-network=y \       # let the guest dial the network
   -S allow-ip-name-lookup=y \  # DNS resolution
-  -S inherit-env=y \           # pass SYNTHETIC_API_KEY to the guest
+  -S inherit-env=y \           # pass SYNTHETIC_API_KEY / GEMINI_API_KEY to the guest
   --dir . \                    # preopen the cwd so files can be read
   target/wasm32-wasip3/release/image_alt_text.wasm <image> [options]
 ```
@@ -172,8 +190,8 @@ wasmtime run \
 - **`--dir .`** is needed for a file-path argument. WASI has no ambient
   filesystem access. Use `--dir /path/to/images` and a path relative to it,
   or feed bytes on **stdin** (`-`), which needs no `--dir`.
-- **`-S inherit-env=y`** forwards `SYNTHETIC_API_KEY`; alternatively pass
-  `--env SYNTHETIC_API_KEY=…` to wasmtime.
+- **`-S inherit-env=y`** forwards `SYNTHETIC_API_KEY` / `GEMINI_API_KEY`;
+  alternatively pass `--env SYNTHETIC_API_KEY=…` / `--env GEMINI_API_KEY=…`.
 
 ### Via `just`
 
@@ -198,10 +216,14 @@ image-alt-text <image-or-url> [options]
 cat pic.jpg | image-alt-text - [options]
 
 <image-or-url> is a local path, `-` for stdin, or an `http(s)://` URL
-(the URL form has the API fetch the image directly — no download).
+(with Synthetic the API fetches the URL; with Gemini the CLI downloads it).
 
 OPTIONS:
   --url <https://…>       Treat the input as a remote image URL
+  --provider <name>       `synthetic` (default) or `gemini`
+  --model <id>            Override the provider model
+                          (synthetic: syn:small:vision,
+                           gemini: gemini-3.5-flash-lite)
   --lang <code|auto>      Output language (en, ko, ja, …) or `auto` to follow
                           text in the image. Default: en
   --tone <concise|detailed|playful>
@@ -209,14 +231,15 @@ OPTIONS:
   --max-tokens <n>        Max completion tokens. Default: 2048
   --retries <n>           Extra attempts on transient 5xx/network errors.
                           Default: 3
-  --json                  Emit {"alt":..,"model":..,"lang":..}
+  --json                  Emit {"alt":..,"provider":..,"model":..,"lang":..}
   -h, --help              Show help
   -V, --version           Show version
 
 ENV:
-  SYNTHETIC_API_KEY       Required. Your Synthetic.new API key.
-  SYNTHETIC_API_URL       Optional endpoint override (testing).
-  ALT_DEBUG               Print the raw API response (debugging).
+  SYNTHETIC_API_KEY       Required with --provider synthetic (the default).
+  GEMINI_API_KEY          Required with --provider gemini.
+  SYNTHETIC_API_URL       Optional Synthetic endpoint override (testing).
+  ALT_DEBUG               Print the raw API response and request (debugging).
 
 Flags accept both `--flag value` and `--flag=value`.
 ```
@@ -236,9 +259,14 @@ image-alt-text --url https://example.com/photo.jpg
 image-alt-text photo.png --lang ko --tone detailed
 # 붉은 노을이 지는 해변에서 사람들이 산책하는 모습...
 
+# Google Gemini instead of Synthetic (remote URLs are downloaded first)
+image-alt-text photo.png --provider gemini
+image-alt-text https://example.com/photo.jpg --provider gemini --json
+# {"alt":"…","provider":"gemini","model":"gemini-3.5-flash-lite","lang":"en"}
+
 # stdin + JSON
 cat meme.webp | image-alt-text - --json
-# {"alt":"A cat sitting in a tiny chair…","model":"syn:small:vision","lang":"en"}
+# {"alt":"A cat sitting in a tiny chair…","provider":"synthetic","model":"syn:small:vision","lang":"en"}
 ```
 
 Qualities:
@@ -249,8 +277,9 @@ Qualities:
 - Auto-detects **JPEG / PNG / GIF / WebP / TIFF** from magic bytes and sends
   a `data:` URL — no separate upload step.
 - **Two input modes**: local image (file path / stdin, sent as a base64
-  `data:` URL) or a remote **`https://` URL** (the API fetches it). A URL is
-  recognized automatically as the positional argument, or via `--url`.
+  `data:` URL) or a remote **`https://` URL**. A URL is recognized
+  automatically as the positional argument, or via `--url`. Synthetic lets
+  its API fetch the URL; Gemini downloads it (following redirects) first.
 - Strips "Photo of…" preambles and wrapping quotes; caps output at 512 chars.
 - **Automatic retry** on transient `5xx` / `429` / `408` / network errors
   (up to `--retries`, default 3, with backoff). `4xx` client errors are not
@@ -263,14 +292,14 @@ Qualities:
 
 | File | Role |
 |------|------|
-| `src/lib.rs` | Core (MIME sniffing, `data:`/URL building, prompt, parsing, retry) **plus** the wasm guest (`wit_bindgen::generate!`) exporting `wasi:cli/run` + `lachuoi:alt-text/alt`. **18 unit tests.** |
+| `src/lib.rs` | Core (MIME sniffing, provider request/response for Synthetic + Gemini, prompt, parsing, retry) **plus** the wasm guest (`wit_bindgen::generate!`) exporting `wasi:cli/run` + `lachuoi:alt-text/alt`. **32 unit tests.** |
 | `src/wasi_http.rs` | One request via `wasi:http/client@0.3.0` (async; body written by a spawned task). |
 | `src/bin/cli.rs` | Native CLI for the host (`--features native`): uses `ureq`. Same core. |
 | `wit/alt-text.wit` | The `lachuoi:alt-text/alt` interface + world (`include wasi:cli/command@0.3.0; export alt;`). |
 | `wit/deps/` | Vendored WASI p3 WIT (`wasi:http@0.3.0`, `wasi:cli@0.3.0`, …) from the `wasip3` crate. |
 | `examples/caller/` | A component that imports `alt` and calls it; composed via `wac`. |
 
-Request shape (OpenAI-compatible):
+Request shape — Synthetic (default), OpenAI-compatible:
 
 ```jsonc
 POST https://api.synthetic.new/openai/v1/chat/completions
@@ -289,6 +318,26 @@ Authorization: Bearer $SYNTHETIC_API_KEY
   ]
 }
 ```
+
+Request shape — Gemini (`--provider gemini`):
+
+```jsonc
+POST https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent
+x-goog-api-key: $GEMINI_API_KEY
+{
+  "system_instruction": {"parts": [{"text": "You are a precise accessibility assistant."}]},
+  "contents": [{"role": "user", "parts": [
+    {"text": "<alt-text prompt>"},
+    // local/remote image (bytes downloaded first): raw base64, no "data:" prefix
+    {"inline_data": {"mime_type": "image/jpeg", "data": "..."}}
+  ]}],
+  "generationConfig": {"maxOutputTokens": 2048, "temperature": 0.4}
+}
+```
+
+Response text is read from `candidates[*].content.parts[*].text` (ignoring
+`"thought": true` reasoning parts); `promptFeedback.blockReason` and
+`finishReason: "MAX_TOKENS"` are reported as errors.
 
 > `syn:small:vision` resolves to a **reasoning** model. It spends part of
 > the token budget on hidden `reasoning` before writing `content`, so
@@ -330,6 +379,10 @@ request-body construction.
 | `opening …: No such file or directory` | Add `--dir .` (or `--dir <image dir>`), or pipe the bytes on stdin. |
 | `connection refused` / DNS | Add `-S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y`. |
 | `SYNTHETIC_API_KEY is not set` | `export SYNTHETIC_API_KEY=…` **and** `-S inherit-env=y` (or `--env SYNTHETIC_API_KEY=…`). |
+| `GEMINI_API_KEY is not set` | `--provider gemini` needs `export GEMINI_API_KEY=…` and `-S inherit-env=y` (or `--env GEMINI_API_KEY=…`). |
+| `image/gif images are not supported by Gemini` | Gemini takes JPEG / PNG / WebP; convert GIF/TIFF (e.g. `magick in.gif out.png`) or use `--provider synthetic`. |
+| Gemini `403 PERMISSION_DENIED` on a URL | We avoid `file_data` for this reason: Gemini's transport downloads URLs and sends inline bytes. If you see it, the bytes were not passed (build/use `generate_url_or_bytes`). |
+| `downloading …: HTTP 301` | Should not happen (up to 3 redirects are followed); if it does, pass the final `https://` URL directly. |
 | `HTTP … failed with status 401` | Bad/missing key. |
 | `HTTP … failed with status 400: Failed to download file: 404/400 …` | The API couldn't fetch your **URL** (wrong link, or a host that blocks bots like some Wikimedia thumb sizes). Use a direct image URL or download it locally. |
 | `500 … media fetch … r2.cloudflarestorage.com … timed out` | Upstream flake: Synthetic re-uploads your image to R2 and occasionally can't fetch it back in time. **Retried automatically** (5xx); if it still fails, retry later or downscale the image. |

@@ -1,13 +1,42 @@
 package lachuoi:alt-text@0.1.0;
 
+/// Reusable alt-text generation interface for other components.
 interface alt {
-  variant error {
-    empty-image,
-    unsupported-format,
-    too-large,
-    request-failed(string),
-    no-content(string),
-  }
-  generate: async func(image: list<u8>, mime: string, lang: string, tone: string) -> result<string, error>;
-  generate-from-url: async func(url: string, lang: string, tone: string) -> result<string, error>;
+    /// Error returned by generation.
+    variant error {
+        /// The image bytes were empty.
+        empty-image,
+        /// The image format is not one of JPEG/PNG/GIF/WebP/TIFF.
+        unsupported-format,
+        /// The image exceeded the size limit.
+        too-large,
+        /// The request or API failed (message included).
+        request-failed(string),
+        /// The model returned no usable text.
+        no-content(string),
+    }
+
+    /// Generate alt text from raw image bytes. `mime` may be empty to infer;
+    /// `provider` is `"synthetic"` (default model `syn:small:vision`) or
+    /// `"gemini"` (`gemini-3.5-flash-lite`), or empty for the default.
+    generate: async func(
+        image: list<u8>, mime: string, provider: string, lang: string, tone: string
+    )
+        -> result<string, error>;
+
+    /// Generate alt text from a remote image URL. With `synthetic` the API
+    /// fetches the URL; with `gemini` the component downloads it and sends
+    /// inline bytes (Gemini's external-URL fetching is unreliable).
+    generate-from-url: async func(
+        url: string, provider: string, lang: string, tone: string
+    )
+        -> result<string, error>;
+}
+
+/// Exports both the reusable interface and the WASI p3 CLI command, so this
+/// one component can be run (`wasmtime run`) *and* imported by other
+/// components.
+world alt-text {
+    include wasi:cli/command@0.3.0;
+    export alt;
 }

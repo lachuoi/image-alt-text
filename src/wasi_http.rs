@@ -89,8 +89,29 @@ pub async fn http_request(
         .await
         .map_err(|e| format!("HTTP transport error: {e:?}"))?;
     let status = response.get_status_code();
+    // Remember a redirect target before the headers are consumed with the body.
+    let location = response
+        .get_headers()
+        .get(&"location".to_string())
+        .into_iter()
+        .next()
+        // `get` yields one `FieldValue` per attribute entry, each a `Vec<u8>`.
+        .map(|values| values.into_iter().collect::<Vec<u8>>())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let body_bytes = read_body(response).await?;
+    if let Some(location) = location {
+        *last_redirect().lock().unwrap_or_else(|e| e.into_inner()) = Some(location);
+    }
     Ok((status, body_bytes))
+}
+
+/// `Location` header of the most recent response, if any. The raw-response
+/// helper does not surface headers, so redirect-aware callers read it here.
+pub fn last_redirect() -> &'static std::sync::Mutex<Option<String>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 /// Blocking wrapper for synchronous callers (the CLI runs inside an async

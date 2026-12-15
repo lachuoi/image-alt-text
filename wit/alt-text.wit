@@ -16,12 +16,20 @@ interface alt {
         no-content(string),
     }
 
-    /// Generate alt text from raw image bytes. `mime` may be empty to infer.
-    generate: async func(image: list<u8>, mime: string, lang: string, tone: string)
+    /// Generate alt text from raw image bytes. `mime` may be empty to infer;
+    /// `provider` is `"synthetic"` (default model `syn:small:vision`) or
+    /// `"gemini"` (`gemini-3.5-flash-lite`), or empty for the default.
+    generate: async func(
+        image: list<u8>, mime: string, provider: string, lang: string, tone: string
+    )
         -> result<string, error>;
 
-    /// Generate alt text from a remote image URL (the API fetches it).
-    generate-from-url: async func(url: string, lang: string, tone: string)
+    /// Generate alt text from a remote image URL. With `synthetic` the API
+    /// fetches the URL; with `gemini` the component downloads it and sends
+    /// inline bytes (Gemini's external-URL fetching is unreliable).
+    generate-from-url: async func(
+        url: string, provider: string, lang: string, tone: string
+    )
         -> result<string, error>;
 }
 

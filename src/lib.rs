@@ -1,17 +1,67 @@
-//! Core logic for `image-alt-text`: read an image, build a Synthetic.new
-//! vision request, and parse the generated alt text. Transport-agnostic so
-//! the same code powers the native binary and the WASI component.
+//! Core logic for `image-alt-text`: read an image, build a vision request for
+//! the selected provider (Synthetic.new or Google Gemini), and parse the
+//! generated alt text. Transport-agnostic so the same code powers the native
+//! binary and the WASI component.
 
 use std::collections::HashMap;
 
 pub const API_URL: &str = "https://api.synthetic.new/openai/v1/chat/completions";
 pub const DEFAULT_MODEL: &str = "syn:small:vision";
+/// Gemini `generateContent` root; the model is appended per request.
+pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+/// Cheapest current Gemini model with image input, suited to short alt text.
+pub const GEMINI_DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
 pub const MAX_BYTES: usize = 20 * 1024 * 1024; // 20 MiB, typical vision limit.
 const MAX_ALT_CHARS: usize = 512;
+
+/// Which vision API generates the alt text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Provider {
+    /// Synthetic.new (OpenAI-compatible chat completions). Default.
+    #[default]
+    Synthetic,
+    /// Google Gemini `generateContent`.
+    Gemini,
+}
+
+impl Provider {
+    /// `"synthetic"` or `"gemini"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Synthetic => "synthetic",
+            Provider::Gemini => "gemini",
+        }
+    }
+
+    /// Model used when `Options::model` is not overridden.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Provider::Synthetic => DEFAULT_MODEL,
+            Provider::Gemini => GEMINI_DEFAULT_MODEL,
+        }
+    }
+}
+
+impl std::str::FromStr for Provider {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "synthetic" | "syn" => Ok(Provider::Synthetic),
+            "gemini" | "google" | "google-gemini" => Ok(Provider::Gemini),
+            other => Err(format!(
+                "unknown provider {other:?} (expected `synthetic` or `gemini`)"
+            )),
+        }
+    }
+}
 
 /// User-facing generation options.
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub provider: Provider,
+    /// Empty means "use [`Provider::default_model`]".
+    pub model: String,
     pub lang: String,
     pub tone: String,
     pub max_tokens: u32,
@@ -27,14 +77,29 @@ impl Default for Options {
         // empty on many images; give it room to think *and* answer.
         // Default output language is English; use `--lang auto` to follow
         // text visible in the image, or any code (ko, ja, …) to force one.
-        Options { lang: "en".into(), tone: "concise".into(), max_tokens: 2048, retries: 3 }
+        Options {
+            provider: Provider::Synthetic,
+            model: String::new(),
+            lang: "en".into(),
+            tone: "concise".into(),
+            max_tokens: 2048,
+            retries: 3,
+        }
+    }
+}
+
+impl Options {
+    /// The model actually used, after applying the provider default.
+    pub fn model(&self) -> &str {
+        if self.model.trim().is_empty() { self.provider.default_model() } else { &self.model }
     }
 }
 
 /// End-to-end: image bytes in, alt text out. `post` performs the HTTP call
 /// (injected so tests can stub it and each target supplies its transport).
-/// Transient failures (see [`is_retryable`]) are retried up to `opts.retries`
-/// times with exponential backoff.
+/// `post` receives the full request URL and JSON body, so the same closure
+/// works for both providers. Transient failures (see [`is_retryable`]) are
+/// retried up to `opts.retries` times with exponential backoff.
 pub fn generate<F>(image: &[u8], opts: &Options, mut post: F) -> Result<String, String>
 where
     F: FnMut(&str, &str) -> Result<String, String>,
@@ -49,37 +114,121 @@ where
             MAX_BYTES / (1024 * 1024)
         ));
     }
-    let mime = detect_mime(image)
-        .ok_or("unsupported image format (need JPEG, PNG, GIF, WebP or TIFF)")?;
+    let mime = detect_mime(image).ok_or_else(|| unsupported_format_message(opts.provider))?;
+    let mime_ok = provider_accepts_mime(opts.provider, mime);
+    if !mime_ok {
+        return Err(format!(
+            "{} images are not supported by Gemini (use JPEG, PNG or WebP)",
+            mime
+        ));
+    }
     let data_url = base64_data_url(mime, image);
-    generate_with_url(&data_url, opts, &mut post)
+    generate_image(&data_url, Some((mime, image)), opts, &mut post)
 }
 
-/// End-to-end for a remote image: the API fetches `image_url` itself (no
-/// download, no base64). `image_url` must be an absolute `http(s)://` URL.
+/// End-to-end for a remote image. Synthetic has the API fetch `image_url`
+/// itself (no download, no base64). Gemini cannot reliably fetch external
+/// URLs on current models, so its transport is expected to download the image
+/// itself; pass the bytes via [`generate_url_or_bytes`] when it does.
+/// `image_url` must be an absolute `http(s)://` URL.
 pub fn generate_url<F>(image_url: &str, opts: &Options, mut post: F) -> Result<String, String>
 where
     F: FnMut(&str, &str) -> Result<String, String>,
 {
+    let image_url = absolute_image_url(image_url)?;
+    generate_image(image_url, None, opts, &mut post)
+}
+
+/// Remote image, with the bytes already fetched by the caller. Gemini needs
+/// this (inline base64); Synthetic uses it too, which avoids its server-side
+/// fetch. `image`'s MIME hint may be empty (it is then sniffed from magic bytes).
+pub fn generate_url_or_bytes<F>(
+    image_url: &str,
+    image: Option<(&str, &[u8])>,
+    opts: &Options,
+    mut post: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
+    let image_url = absolute_image_url(image_url)?;
+    match image {
+        Some((mime, bytes)) => generate_remote_bytes(bytes, mime, opts, post),
+        None if opts.provider == Provider::Gemini => Err(
+            "gemini needs the image bytes: download the URL first, then call \
+             generate_url_or_bytes with the fetched bytes"
+                .into(),
+        ),
+        None => generate_image(image_url, None, opts, &mut post),
+    }
+}
+
+/// Cap on the MIME type hint accepted from callers / `Content-Type` headers.
+const MAX_MIME_HINT: usize = 64;
+
+/// Gemini-backed generation from downloaded bytes. The MIME type comes from
+/// the caller's `Content-Type` when it is a plain `type/subtype`, else from
+/// the magic bytes.
+fn generate_remote_bytes<F>(
+    bytes: &[u8],
+    mime_hint: &str,
+    opts: &Options,
+    mut post: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
+    if bytes.is_empty() {
+        return Err("input image is empty".into());
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err(format!(
+            "image is {} bytes, larger than the {} MiB limit",
+            bytes.len(),
+            MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    // Trust magic bytes first; fall back to the hint for formats we cannot sniff.
+    let mime = match (detect_mime(bytes), sanitize_mime(mime_hint)) {
+        (Some(detected), _) => detected,
+        (None, Some(hint)) => hint,
+        (None, None) => return Err(unsupported_format_message(opts.provider)),
+    };
+    if !provider_accepts_mime(opts.provider, mime) {
+        return Err(format!(
+            "{mime} images are not supported by Gemini (use JPEG, PNG or WebP)"
+        ));
+    }
+    let data_url = base64_data_url(mime, bytes);
+    generate_image(&data_url, Some((mime, bytes)), opts, &mut post)
+}
+
+fn absolute_image_url(image_url: &str) -> Result<&str, String> {
     let lower = image_url.trim().to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(format!("image URL must start with http:// or https://: {image_url}"));
     }
-    generate_with_url(image_url.trim(), opts, &mut post)
+    Ok(image_url.trim())
 }
 
-/// Shared tail: build the request from an already-resolved image URL (either a
-/// `data:` URL or a remote http(s) URL) and run the retry loop.
-fn generate_with_url<F>(image_url: &str, opts: &Options, post: &mut F) -> Result<String, String>
+/// Shared tail: build the provider request and run the retry loop.
+/// `image`: `(mime, bytes)` when the bytes are known locally.
+fn generate_image<F>(
+    image_url: &str,
+    image: Option<(&str, &[u8])>,
+    opts: &Options,
+    post: &mut F,
+) -> Result<String, String>
 where
     F: FnMut(&str, &str) -> Result<String, String>,
 {
     let prompt = build_prompt(&opts.lang, &opts.tone);
-    let body = build_request_body(DEFAULT_MODEL, image_url, &prompt, opts.max_tokens);
+    let body = build_provider_request(opts, image, image_url, &prompt);
+    let url = request_url(opts);
 
     let mut attempt = 0;
     let response = loop {
-        match post(DEFAULT_MODEL, &body) {
+        match post(&url, &body) {
             Ok(resp) => break resp,
             Err(e) if attempt < opts.retries && is_retryable(&e) => {
                 attempt += 1;
@@ -93,7 +242,175 @@ where
             Err(e) => return Err(e),
         }
     };
-    extract_alt_text(&response)
+    extract_response(&response, opts.provider)
+}
+
+/// Full request URL for `opts`, including the Gemini model path.
+pub fn request_url(opts: &Options) -> String {
+    match opts.provider {
+        Provider::Synthetic => API_URL.to_string(),
+        Provider::Gemini => format!("{GEMINI_API_BASE}/{}:generateContent", opts.model()),
+    }
+}
+
+/// Request headers as `(name, value)` pairs.
+pub fn request_headers(opts: &Options, key: &str) -> Vec<(String, String)> {
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    match opts.provider {
+        Provider::Synthetic => headers.push(("Authorization".to_string(), format!("Bearer {key}"))),
+        Provider::Gemini => headers.push(("x-goog-api-key".to_string(), key.to_string())),
+    }
+    headers
+}
+
+/// Environment variable name for the provider's API key.
+pub fn api_key_env_var(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Synthetic => "SYNTHETIC_API_KEY",
+        Provider::Gemini => "GEMINI_API_KEY",
+    }
+}
+
+/// Build the JSON body for the provider. Gemini gets a `systemInstruction`
+/// (same prompt for every image) and inline base64 bytes, since its external
+/// URL fetching is unreliable on current models.
+pub fn build_provider_request(
+    opts: &Options,
+    image: Option<(&str, &[u8])>,
+    image_url: &str,
+    prompt: &str,
+) -> String {
+    if opts.provider == Provider::Synthetic {
+        // Inline bytes win: the caller already encoded them as a `data:` URL.
+        let url = match image {
+            Some((mime, bytes)) if provider_accepts_mime(opts.provider, mime) => {
+                base64_data_url(mime, bytes)
+            }
+            _ => image_url.to_string(),
+        };
+        return build_request_body(opts.model(), &url, prompt, opts.max_tokens);
+    }
+    let image_part = match image {
+        Some((mime, bytes)) if provider_accepts_mime(opts.provider, mime) => {
+            let b64 = base64_data_url(mime, bytes);
+            // Strip the `data:<mime>;base64,` prefix: Gemini wants raw base64.
+            let b64 = b64.rsplit_once(',').map_or(b64.as_str(), |(_, d)| d);
+            format!(
+                "{{\"inline_data\":{{\"mime_type\":{mime},\"data\":{data}}}}}",
+                mime = json_string(mime),
+                data = json_string(b64)
+            )
+        }
+        // No local bytes (or a format Gemini rejects): let it fetch the URL.
+        _ => format!(
+            "{{\"file_data\":{{\"mime_type\":\"image/jpeg\",\"file_uri\":{}}}}}",
+            json_string(image_url),
+        ),
+    };
+    format!(
+        "{{\"system_instruction\":{{\"parts\":[{{\"text\":{sys}}}]}},\
+\"contents\":[{{\"role\":\"user\",\"parts\":[\
+{{\"text\":{prompt}}},{image_part}\
+]}}],\
+\"generationConfig\":{{\"maxOutputTokens\":{max_tokens},\"temperature\":0.4}}}}",
+        sys = json_string("You are a precise accessibility assistant."),
+        prompt = json_string(prompt),
+        max_tokens = opts.max_tokens,
+    )
+}
+
+/// Whether the provider accepts inline uploads of this MIME type ([`More`]).
+fn provider_accepts_mime(provider: Provider, mime: &str) -> bool {
+    match provider {
+        Provider::Synthetic => true,
+        Provider::Gemini => matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "image/heif"
+        ),
+    }
+}
+
+fn unsupported_format_message(provider: Provider) -> String {
+    let format = "JPEG, PNG, GIF, WebP or TIFF";
+    match provider {
+        Provider::Synthetic => format!("unsupported image format (need {format})"),
+        Provider::Gemini => {
+            format!("unsupported image format (Gemini needs JPEG, PNG or WebP; input looked like neither {format})")
+        }
+    }
+}
+
+/// Normalize a caller-supplied MIME hint: lowercase `type/subtype` only.
+pub fn sanitize_mime(hint: &str) -> Option<&str> {
+    let mime = hint.split(';').next().unwrap_or("").trim();
+    (mime.len() <= MAX_MIME_HINT
+        && mime.split_once('/').is_some_and(|(t, s)| {
+            !t.is_empty()
+                && !s.is_empty()
+                && !s.contains('/')
+                && mime.bytes().all(|b| b.is_ascii_graphic())
+        }))
+    .then_some(mime)
+}
+
+/// Parse a provider response into cleaned alt text.
+pub fn extract_response(json: &str, provider: Provider) -> Result<String, String> {
+    match provider {
+        Provider::Synthetic => extract_alt_text(json),
+        Provider::Gemini => extract_gemini_alt_text(json),
+    }
+}
+
+/// Parse Gemini's `candidates[*].content.parts[*].text`, ignoring `thought`
+/// parts, and surface safety blocks / truncation with a clear message.
+pub fn extract_gemini_alt_text(json: &str) -> Result<String, String> {
+    if std::env::var_os("ALT_DEBUG").is_some() {
+        eprintln!("[alt-debug] raw Gemini response:\n{json}");
+    }
+    let text = find_gemini_text(json);
+    let cleaned = text.as_deref().map(clean_alt).unwrap_or_default();
+    if !cleaned.is_empty() {
+        return Ok(cleaned);
+    }
+    let blocked = find_key_string(json, "blockReason")
+        .or_else(|| find_key_string(json, "finishReason").filter(|r| r != "STOP"));
+    let truncated = !json.contains("\"text\"")
+        && json.to_ascii_uppercase().contains("\"MAX_TOKENS\"");
+    Err(if truncated && blocked.as_deref() != Some("SAFETY") {
+        "model ran out of tokens before producing alt text; \
+         raise --max-tokens (reasoning models need headroom)"
+            .into()
+    } else if let Some(reason) = blocked.filter(|r| r != "STOP") {
+        format!("Gemini returned no alt text (reason: {reason})")
+    } else {
+        format!("could not find Gemini content in API response: {}", snippet(json))
+    })
+}
+
+/// Scan the JSON for every `"text":"…"` part and return the first that does
+/// not belong to a `"thought":true` part (reasoning models emit those first).
+fn find_gemini_text(json: &str) -> Option<String> {
+    let needle = "\"text\"";
+    let mut search_from = 0;
+    while let Some(rel) = json[search_from..].find(needle) {
+        let at = search_from + rel + needle.len();
+        search_from = at;
+        let rest = json[at..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else { continue };
+        let Some(decoded) = parse_json_string(rest.trim_start()) else { continue };
+        // Look at this part object: a `"thought":true` on either side of the
+        // text marks it as hidden reasoning. Parts end at `},` or `}`.
+        let obj_start = json[..at].rfind("},{").or_else(|| json[..at].rfind('{')).unwrap_or(0);
+        let obj_end = json[at..].find('}').map_or(json.len(), |i| at + i);
+        let part = &json[obj_start..obj_end];
+        if part.contains("\"thought\":true") || part.contains("\"thought\": true") {
+            continue;
+        }
+        if !decoded.trim().is_empty() {
+            return Some(decoded);
+        }
+    }
+    None
 }
 
 /// A failure is retryable if it is a 5xx, HTTP 429 (rate limited), or a
@@ -689,6 +1006,186 @@ mod tests {
         assert_eq!(language_name("ja"), "Japanese");
         assert!(build_prompt("auto", "concise").contains("same language"));
     }
+
+    // ---- Gemini provider ---------------------------------------------------
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 0];
+
+    fn gemini_opts() -> Options {
+        Options { provider: Provider::Gemini, ..Options::default() }
+    }
+
+    #[test]
+    fn provider_parsing_and_default_model() {
+        assert_eq!("gemini".parse::<Provider>().unwrap(), Provider::Gemini);
+        assert_eq!("GOOGLE".parse::<Provider>().unwrap(), Provider::Gemini);
+        assert_eq!("synthetic".parse::<Provider>().unwrap(), Provider::Synthetic);
+        assert!("openai".parse::<Provider>().is_err());
+        assert_eq!(Provider::Synthetic.default_model(), "syn:small:vision");
+        assert_eq!(Provider::Gemini.default_model(), "gemini-3.5-flash-lite");
+        let opts = gemini_opts();
+        assert!(request_url(&opts).ends_with("/models/gemini-3.5-flash-lite:generateContent"));
+        assert!(request_url(&Options::default()).contains("synthetic.new"));
+    }
+
+    #[test]
+    fn model_override_wins_over_provider_default() {
+        let opts = Options {
+            provider: Provider::Gemini,
+            model: "gemini-3.8-flash".into(),
+            ..Options::default()
+        };
+        assert!(request_url(&opts).contains("/models/gemini-3.8-flash:generateContent"));
+        assert!(request_headers(&opts, "k").iter().any(|(n, _)| n == "x-goog-api-key"));
+    }
+
+    #[test]
+    fn request_headers_match_provider() {
+        let syn = request_headers(&Options::default(), "sk");
+        assert!(syn.iter().any(|(n, v)| n == "Authorization" && v == "Bearer sk"));
+        let gem = request_headers(&gemini_opts(), "gk");
+        assert!(gem.iter().any(|(n, v)| n == "x-goog-api-key" && v == "gk"));
+        assert!(!gem.iter().any(|(n, _)| n == "Authorization"));
+        assert_eq!(api_key_env_var(Provider::Synthetic), "SYNTHETIC_API_KEY");
+        assert_eq!(api_key_env_var(Provider::Gemini), "GEMINI_API_KEY");
+    }
+
+    #[test]
+    fn gemini_body_has_inline_base64_without_data_url() {
+        let body = build_provider_request(
+            &gemini_opts(),
+            Some(("image/png", PNG)),
+            "ignored",
+            "describe",
+        );
+        assert!(body.contains("\"inline_data\":{\"mime_type\":\"image/png\",\"data\":\""));
+        assert!(!body.contains("data:image/png;base64,"));
+        assert!(body.contains("\"system_instruction\""));
+        assert!(body.contains("\"maxOutputTokens\":2048"));
+        assert!(body.contains("\"text\":\"describe\""));
+        assert!(!body.contains("image_url"));
+    }
+
+    #[test]
+    fn gemini_body_falls_back_to_file_data_for_url() {
+        let body =
+            build_provider_request(&gemini_opts(), None, "https://x.test/a.jpg", "p");
+        assert!(body.contains("\"file_data\":{\"mime_type\":\"image/jpeg\",\"file_uri\":\"https://x.test/a.jpg\"}"));
+    }
+
+    #[test]
+    fn parses_gemini_candidate_text() {
+        let body = r#"{"candidates":[{"content":{"parts":[{"text":"A red mug on a desk."}],"role":"model"},"finishReason":"STOP"}]}"#;
+        assert_eq!(extract_gemini_alt_text(body).unwrap(), "A red mug on a desk.");
+        assert_eq!(extract_response(body, Provider::Gemini).unwrap(), "A red mug on a desk.");
+    }
+
+    #[test]
+    fn skips_gemini_thought_parts() {
+        let body = r#"{"candidates":[{"content":{"parts":[
+            {"text":"Let me look closely.","thought":true},
+            {"text":"Two cats sleeping on a sofa."}
+        ]}}]}"#;
+        assert_eq!(extract_gemini_alt_text(body).unwrap(), "Two cats sleeping on a sofa.");
+    }
+
+    #[test]
+    fn gemini_reports_block_and_truncation() {
+        let blocked = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        assert!(extract_gemini_alt_text(blocked).unwrap_err().contains("SAFETY"));
+        let cut = r#"{"candidates":[{"content":{"parts":[]},"finishReason":"MAX_TOKENS"}]}"#;
+        assert!(extract_gemini_alt_text(cut).unwrap_err().contains("--max-tokens"));
+    }
+
+    #[test]
+    fn gemini_generate_posts_inline_bytes_and_parses() {
+        let mut opts = gemini_opts();
+        opts.lang = "ko".into();
+        let mut seen = (String::new(), String::new());
+        let alt = generate(PNG, &opts, |url, body| {
+            seen = (url.to_string(), body.to_string());
+            Ok(r#"{"candidates":[{"content":{"parts":[{"text":"빨간 컵"}]}}]}"#.to_string())
+        })
+        .unwrap();
+        assert_eq!(alt, "빨간 컵");
+        assert!(seen.0.ends_with(":generateContent"));
+        assert!(seen.1.contains("\"inline_data\""));
+        assert!(seen.1.contains("Korean"));
+    }
+
+    #[test]
+    fn gemini_rejects_gif_bytes() {
+        let gif = [b"GIF89a", &[0u8; 8][..]].concat();
+        let err = generate(&gif, &gemini_opts(), |_, _| Ok(String::new())).unwrap_err();
+        assert!(err.contains("image/gif"), "unexpected error: {err}");
+        assert!(err.contains("Gemini"));
+    }
+
+    #[test]
+    fn gemini_url_requires_downloaded_bytes() {
+        let err = generate_url_or_bytes("https://x.test/a.jpg", None, &gemini_opts(), |_, _| {
+            Ok(String::new())
+        })
+        .unwrap_err();
+        assert!(err.contains("needs the image bytes"));
+
+        let mut seen = String::new();
+        let alt = generate_url_or_bytes(
+            "https://x.test/a.jpg",
+            Some(("image/png", PNG)),
+            &gemini_opts(),
+            |_, body| {
+                seen = body.to_string();
+                Ok(r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(alt, "ok");
+        assert!(seen.contains("\"inline_data\":{\"mime_type\":\"image/png\""));
+    }
+
+    #[test]
+    fn sanitize_mime_accepts_only_type_subtype() {
+        assert_eq!(sanitize_mime("image/png"), Some("image/png"));
+        assert_eq!(sanitize_mime(" image/webp; charset=binary"), Some("image/webp"));
+        assert_eq!(sanitize_mime("text/html"), Some("text/html"));
+        assert_eq!(sanitize_mime(""), None);
+        assert_eq!(sanitize_mime("image"), None);
+        assert_eq!(sanitize_mime("image/png/x"), None);
+        assert_eq!(sanitize_mime("image/pn g"), None);
+    }
+
+    #[test]
+    fn gemini_retries_transient_errors() {
+        let mut opts = gemini_opts();
+        opts.retries = 1;
+        let mut calls = 0;
+        let alt = generate(PNG, &opts, |_, _| {
+            calls += 1;
+            if calls == 1 {
+                Err("API returned HTTP 503: busy".to_string())
+            } else {
+                Ok(r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#.to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(alt, "ok");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn synthetic_inline_bytes_become_data_url() {
+        // Regression: inline bytes must reach Synthetic as a `data:` URL, not
+        // as the placeholder URL the caller passes alongside them.
+        let body = build_provider_request(
+            &Options::default(),
+            Some(("image/png", PNG)),
+            "https://inline.invalid/",
+            "p",
+        );
+        assert!(body.contains("\"url\":\"data:image/png;base64,"));
+        assert!(!body.contains("inline.invalid"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -702,37 +1199,49 @@ mod wasi_http;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_guest {
-    use std::collections::HashMap;
-
     use wasip3::wit_bindgen::rt::async_support::{StreamReader, StreamWriter};
     use wasip3::cli;
 
-    use crate::{ensure_success, json_string, Options, API_URL, DEFAULT_MODEL};
+    use crate::{api_key_env_var, ensure_success, extract_response, json_string, Options, Provider};
 
     wit_bindgen::generate!({ world: "alt-text", path: "wit", generate_all });
 
     struct Component;
 
-    // ---- reusable library exports (synchronous) -----------------------------
+    // ---- reusable library exports (async) -----------------------------------
 
     impl exports::lachuoi::alt_text::alt::Guest for Component {
         async fn generate(
             image: Vec<u8>,
-            _mime: String,
+            mime: String,
+            provider: String,
             lang: String,
             tone: String,
         ) -> Result<String, exports::lachuoi::alt_text::alt::Error> {
-            let opts = Options { lang, tone, ..Options::default() };
-            generate_async(Source::Bytes(image), &opts).await.map_err(classify)
+            let opts = Options {
+                provider: provider.parse().map_err(classify)?,
+                lang,
+                tone,
+                ..Options::default()
+            };
+            generate_bytes(Source::Bytes((image, mime)), &opts)
+                .await
+                .map_err(classify)
         }
 
         async fn generate_from_url(
             url: String,
+            provider: String,
             lang: String,
             tone: String,
         ) -> Result<String, exports::lachuoi::alt_text::alt::Error> {
-            let opts = Options { lang, tone, ..Options::default() };
-            generate_async(Source::Url(url), &opts).await.map_err(classify)
+            let opts = Options {
+                provider: provider.parse().map_err(classify)?,
+                lang,
+                tone,
+                ..Options::default()
+            };
+            generate_bytes(Source::Url(url), &opts).await.map_err(classify)
         }
     }
 
@@ -752,47 +1261,72 @@ mod wasm_guest {
 
     export!(Component);
 
+    /// Image already in memory (plus an optional MIME hint).
+    #[derive(Clone)]
     enum Source {
-        Bytes(Vec<u8>),
+        Bytes((Vec<u8>, String)),
         Url(String),
     }
 
-    /// Shared: build the request body and POST it, returning parsed alt text.
-    async fn generate_async(src: Source, opts: &Options) -> Result<String, String> {
-        let (api_url, key) = api_config()?;
-        let (image_url, body_check): (String, Option<&[u8]>) = match &src {
-            Source::Url(u) => {
-                if !(u.starts_with("http://") || u.starts_with("https://")) {
-                    return Err(format!("image URL must start with http(s)://: {u}"));
-                }
-                (u.clone(), None)
+    /// Generate alt text from bytes or a URL. Gemini always needs bytes, so a
+    /// URL is downloaded first; Synthetic lets its API fetch the URL.
+    async fn generate_bytes(src: Source, opts: &Options) -> Result<String, String> {
+        if opts.provider == Provider::Synthetic {
+            if let Source::Url(url) = &src {
+                require_http_url(url)?;
+                return post_and_retry(url, None, opts).await;
             }
-            Source::Bytes(b) => {
-                if b.is_empty() {
-                    return Err("input image is empty".into());
-                }
-                if b.len() > crate::MAX_BYTES {
-                    return Err(format!(
-                        "image is {} bytes, larger than the {} MiB limit",
-                        b.len(),
-                        crate::MAX_BYTES / (1024 * 1024)
-                    ));
-                }
-                let mime = crate::detect_mime(b)
-                    .ok_or("unsupported image format (need JPEG, PNG, GIF, WebP or TIFF)")?;
-                (crate::base64_data_url(mime, b), Some(b))
+        }
+        let (mime, bytes) = match src {
+            // Sniff from magic bytes; fall back to the caller's MIME hint.
+            Source::Bytes((bytes, hint)) => {
+                let mime = crate::detect_mime(&bytes)
+                    .map(str::to_string)
+                    .or_else(|| crate::sanitize_mime(&hint).map(str::to_string))
+                    .unwrap_or_default();
+                (mime, bytes)
+            }
+            Source::Url(url) => {
+                let url = require_http_url(&url)?.to_string();
+                fetch_image(&url).await?
             }
         };
-        let _ = body_check;
+        post_and_retry("https://inline.invalid/", Some((&mime, &bytes)), opts).await
+    }
 
+    fn require_http_url(url: &str) -> Result<&str, String> {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            Ok(url)
+        } else {
+            Err(format!("image URL must start with http(s)://: {url}"))
+        }
+    }
+
+    /// Build the provider request and POST it, retrying transient failures.
+    async fn post_and_retry(
+        image_url: &str,
+        image: Option<(&str, &[u8])>,
+        opts: &Options,
+    ) -> Result<String, String> {
+        let key = api_key(opts.provider)?;
+        let api_url = match (opts.provider, env("SYNTHETIC_API_URL")) {
+            (Provider::Synthetic, Some(base)) => base,
+            _ => crate::request_url(opts),
+        };
         let prompt = crate::build_prompt(&opts.lang, &opts.tone);
-        let body = crate::build_request_body(DEFAULT_MODEL, &image_url, &prompt, opts.max_tokens);
-
-        let headers = vec![
-            ("Authorization".to_string(), format!("Bearer {key}").into_bytes()),
-            ("Content-Type".to_string(), b"application/json".to_vec()),
-            ("Accept".to_string(), b"application/json".to_vec()),
-        ];
+        let body = crate::build_provider_request(opts, image, image_url, &prompt);
+        if std::env::var_os("ALT_DEBUG").is_some() {
+            let shown = if body.len() > 600 {
+                format!("{}… ({} bytes)", &body[..600], body.len())
+            } else {
+                body.clone()
+            };
+            stderr(&format!("[alt-debug] POST {api_url}\n{shown}\n")).await;
+        }
+        let headers: Vec<(String, Vec<u8>)> = crate::request_headers(opts, &key)
+            .into_iter()
+            .map(|(k, v)| (k, v.into_bytes()))
+            .collect();
 
         let mut attempt = 0u32;
         loop {
@@ -814,7 +1348,7 @@ mod wasm_guest {
                         }
                         return Err(e);
                     }
-                    return crate::extract_alt_text(&text);
+                    return extract_response(&text, opts.provider);
                 }
                 Err(e) if attempt < opts.retries && crate::is_retryable(&e) => {
                     attempt += 1;
@@ -827,28 +1361,87 @@ mod wasm_guest {
         }
     }
 
-    fn api_config() -> Result<(String, String), String> {
-        let mut map = HashMap::new();
-        for (k, v) in cli::environment::get_environment() {
-            map.insert(k, v);
-        }
-        let key = map
-            .get("SYNTHETIC_API_KEY")
+    fn env(name: &str) -> Option<String> {
+        cli::environment::get_environment()
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+
+    fn api_key(provider: Provider) -> Result<String, String> {
+        let name = api_key_env_var(provider);
+        env(name)
             .filter(|k| !k.trim().is_empty())
-            .cloned()
-            .ok_or_else(|| "SYNTHETIC_API_KEY is not set".to_string())?;
-        let url = map
-            .get("SYNTHETIC_API_URL")
-            .cloned()
-            .unwrap_or_else(|| API_URL.to_string());
-        Ok((url, key))
+            .ok_or_else(|| format!("{name} is not set"))
+    }
+
+    /// Download a remote image (needed for Gemini) and return `(mime, bytes)`.
+    async fn fetch_image(url: &str) -> Result<(String, Vec<u8>), String> {
+        // Clear any redirect left over from an earlier request in this run.
+        *super::wasi_http::last_redirect().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut url = url.to_string();
+        let mut result = super::wasi_http::http_request(
+            wasip3::http::types::Method::Get,
+            &url,
+            vec![],
+            None,
+        )
+        .await;
+        // Follow a few redirects (image CDNs routinely 301 plain names).
+        for _ in 0..3 {
+            let redirect = match &result {
+                Ok((status, _)) if (300..400).contains(status) => {
+                    super::wasi_http::last_redirect()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                }
+                _ => break,
+            };
+            let Some(next) = redirect else { break };
+            url = resolve_redirect(&url, &next);
+            result = super::wasi_http::http_request(
+                wasip3::http::types::Method::Get,
+                &url,
+                vec![],
+                None,
+            )
+            .await;
+        }
+        // A download flake should not burn the request retry budget.
+        let (status, bytes) = match result {
+            Ok(ok) => ok,
+            Err(e) => return Err(format!("downloading {url}: {e}")),
+        };
+        if !(200..300).contains(&status) {
+            return Err(format!("downloading {url}: HTTP {status}"));
+        }
+        let mime = crate::detect_mime(&bytes).map(str::to_string).unwrap_or_else(|| "image/jpeg".into());
+        Ok((mime, bytes))
+    }
+
+    /// Resolve a `Location` header against the URL that produced it.
+    fn resolve_redirect(base: &str, location: &str) -> String {
+        if location.starts_with("http://") || location.starts_with("https://") {
+            return location.to_string();
+        }
+        let origin = base.split_once("://").map(|(s, rest)| {
+            let host = rest.split('/').next().unwrap_or("");
+            format!("{s}://{host}")
+        });
+        if let Some(origin) = origin {
+            if location.starts_with('/') {
+                return format!("{origin}{location}");
+            }
+        }
+        location.to_string()
     }
 
     fn classify(e: String) -> exports::lachuoi::alt_text::alt::Error {
         use exports::lachuoi::alt_text::alt::Error;
         if e.contains("empty image") {
             Error::EmptyImage
-        } else if e.contains("unsupported image format") {
+        } else if e.contains("unsupported image format") || e.contains("not supported by Gemini") {
             Error::UnsupportedFormat
         } else if e.contains("larger than") {
             Error::TooLarge
@@ -899,6 +1492,8 @@ mod wasm_guest {
                     }
                     input = Some(need(&mut i)?);
                 }
+                "--provider" => opts.provider = need(&mut i)?.parse::<Provider>()?,
+                "--model" => opts.model = need(&mut i)?,
                 "--lang" => opts.lang = need(&mut i)?,
                 "--tone" => opts.tone = need(&mut i)?,
                 "--max-tokens" => {
@@ -921,17 +1516,18 @@ mod wasm_guest {
         let input = input.ok_or("missing image path (use '-' for stdin)")?;
         let lowered = input.to_ascii_lowercase();
         let alt = if lowered.starts_with("http://") || lowered.starts_with("https://") {
-            generate_async(Source::Url(input), &opts).await
+            generate_bytes(Source::Url(input), &opts).await
         } else {
             let bytes = read_input(&input).await?;
-            generate_async(Source::Bytes(bytes), &opts).await
+            generate_bytes(Source::Bytes((bytes, String::new())), &opts).await
         }?;
 
         if json {
             stdout(&format!(
-                "{{\"alt\":{},\"model\":{},\"lang\":{}}}\n",
+                "{{\"alt\":{},\"provider\":{},\"model\":{},\"lang\":{}}}\n",
                 json_string(&alt),
-                json_string(DEFAULT_MODEL),
+                json_string(opts.provider.as_str()),
+                json_string(opts.model()),
                 json_string(&opts.lang)
             ))
             .await;
@@ -1005,14 +1601,19 @@ USAGE:
 
 OPTIONS:
     --url <https://…>    Treat the input as a remote image URL
+    --provider <name>    `synthetic` (default) or `gemini`
+    --model <id>         Override the provider model
+                         (synthetic: syn:small:vision, gemini: gemini-3.5-flash-lite)
     --lang <code|auto>   Output language (en, ko, ja, …) or `auto`. Default: en
     --tone <concise|detailed|playful>          Default: concise
     --max-tokens <n>     Max completion tokens. Default: 2048
     --retries <n>        Extra attempts on transient errors. Default: 3
-    --json               Emit {\"alt\":..,\"model\":..,\"lang\":..}
+    --json               Emit {\"alt\":..,\"provider\":..,\"model\":..,\"lang\":..}
     -h, --help / -V, --version
 
-ENV: SYNTHETIC_API_KEY (required), SYNTHETIC_API_URL (optional), ALT_DEBUG
-Model: syn:small:vision
+ENV: SYNTHETIC_API_KEY (default provider), GEMINI_API_KEY (--provider gemini),
+     SYNTHETIC_API_URL (optional), ALT_DEBUG
+
+Models: syn:small:vision (synthetic), gemini-3.5-flash-lite (gemini)
 ";
 }
