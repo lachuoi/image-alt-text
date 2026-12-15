@@ -1261,6 +1261,7 @@ mod wasm_guest {
             };
             generate_bytes(Source::Bytes((image, mime)), &opts)
                 .await
+                .map(|alt| opts.with_attribution(&alt))
                 .map_err(classify)
         }
 
@@ -1276,7 +1277,10 @@ mod wasm_guest {
                 tone,
                 ..Options::default()
             };
-            generate_bytes(Source::Url(url), &opts).await.map_err(classify)
+            generate_bytes(Source::Url(url), &opts)
+                .await
+                .map(|alt| opts.with_attribution(&alt))
+                .map_err(classify)
         }
     }
 
