@@ -125,7 +125,7 @@ fn run() -> Result<()> {
             json_string(&opts.lang)
         );
     } else {
-        println!("{alt}");
+        println!("{}", opts.with_attribution(&alt));
     }
     Ok(())
 }
@@ -208,6 +208,7 @@ OPTIONS:
     --retries <n>        Extra attempts on transient 5xx/network errors.
                          Default: 3
     --json               Emit {\"alt\":..,\"provider\":..,\"model\":..,\"lang\":..}
+                         (plain output ends with `(via <provider> · <model>)`)
     -h, --help           Show this help
     -V, --version        Show version
 

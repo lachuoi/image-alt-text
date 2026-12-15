@@ -32,6 +32,12 @@ unreliable on current models, so for `gemini` the CLI/component **downloads**
 a remote URL (following redirects) and sends inline bytes. Gemini accepts
 JPEG / PNG / WebP (GIF / TIFF are rejected with a clear error).
 
+Plain-text output ends with a friendly attribution note naming the model that
+wrote it, e.g. `A rusty brown gear with a large letter R (via Synthetic.new ·
+syn:small:vision)`. It reflects the effective model, so a `--model` override
+appears there too. `--json` keeps the fact separate: `alt` is the bare text and
+`provider` / `model` are their own fields.
+
 [`wit-bindgen`]: https://github.com/bytecodealliance/wit-bindgen
 [`wasip3`]: https://crates.io/crates/wasip3
 [`wasmtime`]: https://wasmtime.dev
@@ -261,6 +267,7 @@ image-alt-text photo.png --lang ko --tone detailed
 
 # Google Gemini instead of Synthetic (remote URLs are downloaded first)
 image-alt-text photo.png --provider gemini
+# A rusty brown gear with a large letter R (via Google Gemini · gemini-3.5-flash-lite)
 image-alt-text https://example.com/photo.jpg --provider gemini --json
 # {"alt":"…","provider":"gemini","model":"gemini-3.5-flash-lite","lang":"en"}
 
@@ -301,10 +308,10 @@ Each release ships three GitHub assets, produced by `just release <version>`:
 Verify a download:
 
 ```sh
-just release-verify image_alt_text-v0.1.1.wasm
+just release-verify image_alt_text-v0.1.2.wasm
 # or, by hand:
 sha256sum -c SHA256SUMS && wasm-tools validate --features component-model \
-  image_alt_text-v0.1.1.wasm
+  image_alt_text-v0.1.2.wasm
 ```
 
 **Reproducible builds.** `rust-toolchain.toml` pins the compiler and
@@ -318,8 +325,8 @@ Cut a release:
 
 ```sh
 # bump `version` in Cargo.toml, commit, then:
-just release 0.1.1            # build + verify + stage dist/v0.1.1/ (dry run)
-just release 0.1.1 --publish  # tag, push, and `gh release create` the assets
+just release 0.1.2            # build + verify + stage dist/v0.1.2/ (dry run)
+just release 0.1.2 --publish  # tag, push, and `gh release create` the assets
 ```
 
 ---

@@ -40,6 +40,14 @@ impl Provider {
             Provider::Gemini => GEMINI_DEFAULT_MODEL,
         }
     }
+
+    /// Human-friendly provider name for the attribution note.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Provider::Synthetic => "Synthetic.new",
+            Provider::Gemini => "Google Gemini",
+        }
+    }
 }
 
 impl std::str::FromStr for Provider {
@@ -92,6 +100,16 @@ impl Options {
     /// The model actually used, after applying the provider default.
     pub fn model(&self) -> &str {
         if self.model.trim().is_empty() { self.provider.default_model() } else { &self.model }
+    }
+
+    /// Alt text plus a friendly attribution line naming the model that wrote it,
+    /// e.g. `… (via Synthetic.new · syn:small:vision)`.
+    pub fn with_attribution(&self, alt: &str) -> String {
+        format!(
+            "{alt} (via {} · {})",
+            self.provider.display_name(),
+            self.model()
+        )
     }
 }
 
@@ -1029,6 +1047,23 @@ mod tests {
     }
 
     #[test]
+    fn attribution_names_provider_and_model() {
+        assert_eq!(
+            Options::default().with_attribution("A red mug."),
+            "A red mug. (via Synthetic.new · syn:small:vision)"
+        );
+        assert_eq!(
+            gemini_opts().with_attribution("빨간 머그컵."),
+            "빨간 머그컵. (via Google Gemini · gemini-3.5-flash-lite)"
+        );
+        let opts = Options { model: "custom:model".into(), ..Options::default() };
+        assert_eq!(
+            opts.with_attribution("x"),
+            "x (via Synthetic.new · custom:model)"
+        );
+    }
+
+    #[test]
     fn model_override_wins_over_provider_default() {
         let opts = Options {
             provider: Provider::Gemini,
@@ -1532,7 +1567,7 @@ mod wasm_guest {
             ))
             .await;
         } else {
-            stdout(&format!("{alt}\n")).await;
+            stdout(&format!("{}\n", opts.with_attribution(&alt))).await;
         }
         Ok(())
     }
@@ -1609,6 +1644,7 @@ OPTIONS:
     --max-tokens <n>     Max completion tokens. Default: 2048
     --retries <n>        Extra attempts on transient errors. Default: 3
     --json               Emit {\"alt\":..,\"provider\":..,\"model\":..,\"lang\":..}
+                         (plain output ends with `(via <provider> · <model>)`)
     -h, --help / -V, --version
 
 ENV: SYNTHETIC_API_KEY (default provider), GEMINI_API_KEY (--provider gemini),
